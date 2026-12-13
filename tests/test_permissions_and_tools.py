@@ -81,7 +81,7 @@ class PermissionsAndToolsTests(unittest.TestCase):
             self.assertIn("bash", visible)
             self.assertNotIn("run_shell", visible)
 
-            result = registry.execute("run_shell", {"command": "Write-Output hello"}, registry.make_context("demo", []))
+            result = registry.execute("run_shell", {"command": "echo hello"}, registry.make_context("demo", []))
 
             self.assertTrue(result.ok)
             self.assertEqual(result.tool, "run_shell")
