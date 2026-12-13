@@ -1,0 +1,61 @@
+{
+  "provider": {
+    "api_key_env": "OPENAI_API_KEY",
+    "model": "gpt-4.1-mini",
+    "base_url": null
+  },
+  "workspace": {
+    "root": ".",
+    "session_dir": ".agent_sessions"
+  },
+  "runtime": {
+    "max_turns": 8,
+    "max_tool_output_chars": 8000,
+    "command_timeout_seconds": 20,
+    "stream_output": true,
+    "doom_loop_threshold": 3,
+    "continue_loop_on_deny": false,
+    "max_compactions_per_run": 1,
+    "agent_name": "build",
+    "include_workspace_tree": false,
+    "max_workspace_tree_entries": 40
+  },
+  "sandbox": {
+    "backend": "host",
+    "docker_image": "python:3.12-slim",
+    "memory_limit": "512m",
+    "cpu_limit": "1.0",
+    "pids_limit": 128,
+    "network_mode": "none",
+    "read_only_root": true,
+    "fallback_to_host": false
+  },
+  "permissions": {
+    "confirm_policy": "always"
+  },
+  "logging": {
+    "usage_summary": true
+  },
+  "tools": {
+    "custom": [
+      {
+        "name": "echo_name",
+        "description": "Echo a provided name through an external command.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "name": {"type": "string"}
+          },
+          "required": ["name"]
+        },
+        "command": ["python", "scripts/echo_tool.py"]
+      }
+    ],
+    "mcp_servers": [
+      {
+        "name": "repo_tools",
+        "command": ["python", "mcp_servers/repo_tools.py", "--workspace", "."]
+      }
+    ]
+  }
+}

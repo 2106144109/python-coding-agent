@@ -1,0 +1,67 @@
+{
+  "provider": {
+    "api_key_env": "OPENAI_API_KEY",
+    "model": "deepseek-chat",
+    "base_url": "https://api.deepseek.com",
+    "max_retries": 3,
+    "retry_base_delay_seconds": 1.0
+  },
+  "workspace": {
+    "root": ".",
+    "session_dir": ".swebench_agent_sessions/ablation_bare_baseline",
+    "storage_backend": "sqlite"
+  },
+  "runtime": {
+    "max_turns": 28,
+    "max_tool_output_chars": 12000,
+    "command_timeout_seconds": 30,
+    "stream_output": false,
+    "doom_loop_threshold": 4,
+    "continue_loop_on_deny": true,
+    "max_compactions_per_run": 0,
+    "context_window_tokens": 20000,
+    "compaction_trigger_ratio": 0.65,
+    "agent_name": "swebench_bare_baseline",
+    "include_workspace_tree": false,
+    "max_workspace_tree_entries": 40,
+    "strict_visible_tools": true,
+    "disabled_tools": [
+      "repo_map",
+      "code_search",
+      "update_evidence",
+      "preview_patch",
+      "apply_patch",
+      "revert_patch"
+    ],
+    "enable_evidence_gating": false,
+    "enable_context_compaction": false,
+    "max_parallel_tools": 1
+  },
+  "permissions": {
+    "confirm_policy": "never"
+  },
+  "logging": {
+    "usage_summary": false
+  },
+  "agents": {
+    "swebench_bare_baseline": {
+      "description": "Bare single-loop ReAct baseline (serial execution, no AST RAG, no evidence gating, no compaction).",
+      "mode": "primary",
+      "max_steps": 28,
+      "visible_tools": [
+        "read_file",
+        "grep",
+        "glob",
+        "ls",
+        "bash",
+        "edit",
+        "multiedit",
+        "write_file"
+      ],
+      "options": {
+        "temperature": 0.1
+      },
+      "prompt": "You are solving a SWE-bench issue in an already checked-out Python repository. The issue statement is the source of truth; NEVER run git log/blame/branch/tag commands or search git history. Use `grep`, `glob`, `ls`, and `read_file` to locate the bug, ALWAYS preferring `read_file` with `start_line`/`end_line` over repeated `bash Get-Content` commands. Once the relevant implementation is understood, apply a minimal, strictly scoped behavioral fix directly using `edit`, `multiedit`, or `write_file` (do not submit a no-op refactor or spend 15+ turns browsing unrelated tests). Shell commands run in Windows PowerShell from the repo root (do not `cd`, do not use Unix-only commands like `head`/`sed`). Do NOT waste turns deleting `__pycache__` or `*.pyc` (automatically ignored). Note that host Python may lack legacy runtime dependencies: do NOT run `pip install` or retry incompatible full test suites; validate modified files with `python -m py_compile <file>` and careful inspection of relevant source and test files. Leave clean unstaged changes in the repository working tree and finish concisely."
+    }
+  }
+}

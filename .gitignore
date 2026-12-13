@@ -1,0 +1,16 @@
+.env
+coding-agent.json
+.vscode/
+.agent_sessions/
+.swebench_agent_sessions/
+.swebench_work*/
+.tmp_*/
+.pytest_cache/
+.pytest_tmp/
+eval/results/
+predictions*.jsonl
+__pycache__/
+*.pyc
+build/
+dist/
+*.egg-info/

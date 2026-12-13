@@ -1,0 +1,66 @@
+{
+  "provider": {
+    "api_key_env": "OPENAI_API_KEY",
+    "model": "deepseek-chat",
+    "base_url": "https://api.deepseek.com",
+    "max_retries": 3,
+    "retry_base_delay_seconds": 1.0
+  },
+  "workspace": {
+    "root": ".",
+    "session_dir": ".swebench_agent_sessions/v2_full_harness",
+    "storage_backend": "sqlite"
+  },
+  "runtime": {
+    "max_turns": 28,
+    "max_tool_output_chars": 12000,
+    "command_timeout_seconds": 30,
+    "stream_output": false,
+    "doom_loop_threshold": 4,
+    "continue_loop_on_deny": true,
+    "max_compactions_per_run": 3,
+    "context_window_tokens": 20000,
+    "compaction_trigger_ratio": 0.65,
+    "agent_name": "swebench_v2_full",
+    "include_workspace_tree": false,
+    "max_workspace_tree_entries": 40,
+    "strict_visible_tools": true,
+    "disabled_tools": [],
+    "enable_evidence_gating": true,
+    "enable_context_compaction": true,
+    "max_parallel_tools": 4
+  },
+  "permissions": {
+    "confirm_policy": "never"
+  },
+  "logging": {
+    "usage_summary": false
+  },
+  "agents": {
+    "swebench_v2_full": {
+      "description": "Full V2 Coding Agent Harness for SWE-bench evaluation.",
+      "mode": "primary",
+      "max_steps": 28,
+      "visible_tools": [
+        "repo_map",
+        "code_search",
+        "read_file",
+        "grep",
+        "glob",
+        "ls",
+        "bash",
+        "update_evidence",
+        "preview_patch",
+        "apply_patch",
+        "revert_patch",
+        "edit",
+        "multiedit",
+        "write_file"
+      ],
+      "options": {
+        "temperature": 0.1
+      },
+      "prompt": "You are solving a SWE-bench issue in an already checked-out Python repository. The issue statement is the source of truth; NEVER run git log/blame/branch/tag commands or search git history. During localize, use `code_search` (hybrid AST + BM25) and `repo_map` for concept/symptom queries and `grep`/`glob` for exact identifiers, and issue multiple read-only tool calls in parallel when exploring several symbols or files. ALWAYS prefer `read_file` with `start_line`/`end_line` over `bash Get-Content` to read source or test slices. Follow the staged evidence workflow strictly: localize -> update_evidence(phase='propose_patch', candidate_files, candidate_symbols, root_cause, confidence>=0.7, verification_plan, patch_plan) -> preview_patch -> update_evidence(phase='apply_patch') -> apply_patch (or revert_patch if an edit is wrong). Treat `root_cause` as a falsifiable hypothesis: before editing, trace actual execution semantics carefully so your patch fixes real runtime behavior (never submit a semantically equivalent refactor); if new evidence contradicts your hypothesis, revise it via `update_evidence`. Aim to move to `propose_patch` promptly once the relevant implementation is understood rather than spending 15+ turns browsing tests. Keep edits minimal and strictly scoped. Shell commands run in Windows PowerShell from the repo root (do not `cd`, do not use Unix-only commands like `head`/`sed`). Do NOT waste turns deleting `__pycache__` or `*.pyc` (automatically ignored). Note that host Python may lack legacy runtime dependencies: do NOT run `pip install` or retry incompatible full test suites; validate modified files with `python -m py_compile <file>`, careful call-site/logic trace, and a small isolated Python snippet if helpful. Finally call `update_evidence(phase='done', validation_summary=...)` and finish concisely."
+    }
+  }
+}

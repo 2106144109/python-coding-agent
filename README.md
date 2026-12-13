@@ -1,0 +1,131 @@
+# Python Coding Agent & Agent Harness
+
+受 `opencode` / Claude Code 启发构建的**生产级 Coding Agent 运行时与评测 Harness**（Python 3.11+）。围绕 **可控编排、安全沙箱、上下文工程、全链路可观测与自动化评测闭环** 五大工程维度设计。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart TD
+    Entry["CLI / TUI / FastAPI + SSE + PTY"] --> Loop["SessionProcessor (5-Stage Evidence Gating)"]
+    Loop --> Wave["Wave Scheduler (Read-Parallel / Write-Barrier)"]
+    Loop --> Hooks["RuntimeHook Layer (ContextBudgetHook + TraceHook)"]
+    Loop --> Doom["3-Class DoomLoopDetector (Exact / Oscillation / Error Streak)"]
+    Loop --> Multi["Multi-Agent (build / explore / verifier + ProjectMemory)"]
+
+    Wave --> Reg["ToolRegistry + Permission Guard"]
+    Reg --> Index["AST Repo Map + BM25 Hybrid Code Search"]
+    Reg --> Patch["Patch Pipeline (SHA-256 Optimistic Lock + revert_patch)"]
+    Reg --> MCP["Real Repo-Tools MCP Server (Stdio Content-Length JSON-RPC)"]
+    Reg --> Sandbox["Docker 6-Layer Hardened Sandbox / Host Executor"]
+
+    Loop --> Store["Dual Storage Backend (SQLite WAL / JSON)"]
+    Loop --> LLM["LLMClient (Exponential Backoff Retry + Model Fallback)"]
+    Harness["Eval Harness (Concurrent Runner + Failure Taxonomy)"] --> Loop
+```
+
+---
+
+## 五大核心工程亮点
+
+### 1. Agent 编排与运行时（Runtime & Multi-Agent）
+- **5 阶段 Evidence Gating 状态机**：`localize -> propose_patch -> apply_patch -> validate -> done`，未收集足够定位证据阻止写入，修改代码后经 `Validation Gate` 强制验证才能收口。
+- **多工具并行波次调度（Wave Scheduler）**：按工具 `concurrency_safe` 保守声明切分执行波次——连续只读工具并发执行（`ThreadPoolExecutor` 保序回收 + `observed_files` 锁与并集合并防 Lost Update），写/状态工具作为串行屏障；短路时严格维持 1:1 `tool_call_id` 协议不变式。
+- **可插拔 `RuntimeHook` 层 & 3 类 `DoomLoopDetector`**：8 个生命周期切点彻底解耦主循环与外围插件；死循环检测覆盖 `A->A->A` 重复、`A->B->A->B` 周期振荡与同工具连续报错，支持根据 `confirm_policy` 与 `sys.stdin.isatty()` 自动切换交互式 `ask` 与无头 `deny` 降级。
+- **可控消融特性开关**（`app/config.py` / `app/domain/tool/registry.py`）：支持 `strict_visible_tools`、`disabled_tools`（Schema 隐藏 + `execute()` 硬拦截双隔离）、`enable_evidence_gating`、`enable_context_compaction` 与 `max_parallel_tools`，便于无偏差评测各模块真实收益。
+- **Multi-Agent 分工与长期记忆**：`build`（主控）+ `explore`（只读定位）+ `verifier`（独立 diff/测试审查），子 Agent 发现单调回流父 `EvidenceState` 但不越权推进写阶段；内置跨 Session `ProjectMemory`。
+
+### 2. MCP 与安全护栏
+- **Docker 6 层安全沙箱**（`app/domain/sandbox/`）：`--network none`、`--memory/--cpus`、`--pids-limit`（防 Fork 炸弹）、`--cap-drop ALL --security-opt no-new-privileges`、`--read-only` + 受限 `/tmp`，超时自动 `docker rm -f`，默认 Fail-Closed 不静默降级宿主机。
+- **Patch SHA-256 乐观锁与安全回滚**：`preview_patch` 绑定文件 SHA-256 指纹，`apply_patch` 写前防并发脏写并留存快照，验证失败时支持 `revert_patch` 校验后无损回滚；所有文件写入按原文件主导换行符写回（`_write_text_preserving_eol`），跨平台保持干净 `git diff`。
+- **真实 Repo-Tools MCP Server**（`mcp_servers/repo_tools.py`）：标准 Content-Length JSON-RPC 2.0 stdio 服务，暴露 `git_status` / `git_diff` / `git_log` / `run_unittest`（防路径穿越 + `shell=False` 防注入）。
+
+### 3. 上下文工程与代码 RAG（Context Engineering）
+- **AST Repo Map + BM25 Hybrid 代码检索**（`app/domain/code_index/`）：Python AST 按类/函数/方法语义切片，代码专用驼峰/下划线分词，`BM25 + AST符号名 + 路径` 三路混合重排，配合分页 `read_file(start_line, end_line)` 精准定位；遍历按源码目录优先于 `tests/` 排序、`os.walk` 目录剪枝（`max_files=1200`）并内置基于 `(文件数, max_mtime_ns)` 指纹的进程内 LRU 缓存。
+- **三层渐进式非破坏性上下文压缩**（`app/session_compaction.py`）：
+  - **Layer 1**：单条超长输出按 60% 头 + 40% 尾截断落盘（保留结尾 Traceback）。
+  - **Layer 2**：`ContextBudgetHook` 命中 70% 水位时倒序扫描剪枝旧工具输出（保护近期窗口 + KV-Cache 滞后阈值 + 原始日志不删）。
+  - **Layer 3**：剪枝后仍超 85% 水位时插入非破坏性 `CompactionPart` 锚点，保留原始目标、权威 `EvidenceState`、改动文件与失败尝试记录，并支持多次压缩增量合并。
+
+### 4. 可观测性与自动化评测 Harness
+- **全链路 `TraceHook`**（`app/domain/observability/`）：通过 `RuntimeHook` 记录 `run / llm_call / tool_call / error` Span，支持本地 JSONL 零依赖落盘与可选 LangFuse 导出（异常隔离，不影响主循环）。
+- **自动化评测与 SWE-bench 消融 Harness**（`eval/` & `scripts/`）：
+  - 内置独立隐藏单测评测集（`eval/runner.py`），支持多变体并发消融与自动 Failure Taxonomy 失败归因；
+  - 集成 **SWE-bench Verified-mini** 批量预测与分批 Docker 判分管线（共享 bare mirror 缓存、`--resume` 断点续跑、进程树级联超时回收、`TraceHook` 联合报表 `eval/swebench_report.py`）；CI 接入离线 Harness 冒烟门禁。
+
+### 5. 后端存储与容错底座
+- **SQLite WAL 持久化**（`app/domain/session/sqlite_store.py`）：`journal_mode=WAL` + `busy_timeout` 实现读写并发无阻塞、$O(1)$ 原子消息追加及按 `evidence_phase / mode` 索引查询。
+- **Provider 容错降级**（`app/domain/provider/`）：区分瞬态（429/5xx/超时）与不可重试异常（401/上下文溢出），指数退避 + Jitter 重试并支持 `fallback_models` 自动降级。
+
+---
+
+## SWE-bench Verified-mini 真实模型消融评测（`n=20 × 4`，共 80 次 Run）
+
+在 `MariusHobbhahn/swe-bench-verified-mini` 上使用固定随机种子（`seed=42`）分层抽取 **`20` 题**（`10 django/django@3.1` + `10 sphinx-doc/sphinx`，详见 [eval/swebench_subset_20.json](eval/swebench_subset_20.json)），锁定同一模型 **`deepseek-chat`**（`temperature=0.1`、`max_turns=28`、`context_window_tokens=20000`、`compaction_trigger_ratio=0.65`、`storage_backend=sqlite`），通过 WSL2 官方 SWE-bench Docker 隐藏单测判分：
+
+| Variant（消融配置） | 官方原始 Resolved | 去 Flake 审计后* | Patch Rate | Apply Rate | Avg Steps | Avg Tokens | P95 Latency | 估算原价 Cost** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v3_light_harness`**（去重门控税，保留并行 + 压缩 + RAG） | **65.0%** (13/20) | **70.0%** (14/20) | 85.0% (17/20) | **100%** (17/17) | 11.20 | **93,428** | 45.9s | **\$0.5218** |
+| **`v2_full_harness`**（完整 5 阶段重门控） | **60.0%** (12/20) | **60.0%** (12/20) | 75.0% (15/20) | **100%** (15/15) | 16.95 | 168,836 | 81.4s | \$0.9620 |
+| **`ablation_no_code_rag`**（仅禁用 `repo_map` / `code_search`） | **45.0%** (9/20) | **50.0%** (10/20) | 75.0% (15/20) | **100%** (15/15) | 17.45 | 170,777 | 51.8s | \$0.9607 |
+| **`ablation_bare_baseline`**（串行单循环裸基线） | **70.0%** (14/20) | **75.0%** (15/20) | **90.0%** (18/20) | **100%** (18/18) | **10.80** | 102,994 | **40.7s** | \$0.5737 |
+
+- **\*Flake 审计说明**：`sphinx-doc__sphinx-8475` 上全部 4 组生成了完全一致的 `1072B` 补丁且均通过目标 `FAIL_TO_PASS` 用例 `test_TooManyRedirects_on_HEAD`；`no_code_rag`、`bare_baseline` 与 `v3_light_harness` 在官方容器 `PASS_TO_PASS` 回归阶段分别因 `test_build_linkcheck.py` 实时外连 `google.com` / `www.w3.org` 发生偶发网络错误（`HTTPSConnectionError` / `NameResolutionError`）被官方脚本标为失败，上表同步披露双口径。
+- **\*\*费用按无缓存原价估算**（DeepSeek 自动 Prefix Cache 下实际账单约低 3 倍）。
+
+### 关键工程结论
+1. **基于消融数据“做减法”（V2 → V3 迭代）**：`v2` 虽然已交卷精准率达 **80.0%（12/15）**，但强制 5 阶段 `Evidence Gating` 在 20 题中多消耗了 83 次串行调用（平均 +6.15 步），在宿主机缺少旧版测试依赖的模式 1A 下无法获得真实测试反馈闭环，导致 5 题耗尽步数未交卷。去掉强制重门控税后的 **`v3_light_harness`** 相对 `v2` 通过率提升 **+5~+10 pp**（`60% → 65%/70%`），平均步数 **-33.9%**、平均 Token **-44.7%**、P95 延迟 **-43.6%**、成本 **-45.8%**，并对比 `ablation_bare_baseline` 以更低平均 Token（**`-9.3%`**）打平通过率（仅差 `django-12774` 1 题采样差异）。
+2. **三层压缩确定性省 Token**：`ContextBudgetHook` 在跑满 28 步的长链路任务上效果显著——`django__django-11885` 累计 Token 相比 `bare_baseline` 降低 **`37.0%`（`v2`） / `38.4%`（`v3`）**，`sphinx-doc__sphinx-9229` 降低 **`18.1%`（`v2`） / `14.1%`（`v3`）**。
+3. **工具错误尾差定位**：`TraceHook` 审计显示 `v3` 全组 46 次工具失败中 50%（23 次，含 18 次 `doom_loop` 拦截）集中发生在 `sphinx-9230` 单题（`continue_loop_on_deny: true` 下持续重试），剔除该异常单题后其余 19 题工具错误率为 **`11.0%`**。
+4. **跨平台工程可靠性**：80 场真实并发运行 **0 卡死、0 孤儿进程、65/65 非空补丁 100.0% 成功 Apply**。
+
+---
+
+## SWE-bench Verified-mini Mode 1B（容器内真单测闭环：`n=20 × 2`）
+
+将工具 `bash` 切入官方 SWE-bench Linux 容器 `/testbed`（`conda activate testbed`、`--network none`、`--memory 2g`、`--cpus 2.0`、`--pids-limit 128`、`max_turns=32`），对比具备 **Wave 并行 + AST/BM25 RAG + 3 层压缩 + 后验测试门控 + 单轮工具冷却 + `edit↔revert_patch` 震荡识别** 的 `v4_harness_1b` 与同容器内串行 `ablation_bare_baseline_1b`（[详细逐题报告](docs/swebench_mode1b_report.md)）：
+
+| Variant（Mode 1B 消融配置） | Resolved (Pass@1) | Patch Rate | Apply Rate | 提交精准率 | Avg Steps | Tool Err Rate | CodeRAG | Prune | Total Cost |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v4_harness_1b`（完整 Harness）** | **80.0%** (16/20) | **80.0%** (16/20) | **100%** (16/16) | **100%** (16/16, `0 failed`) | **16.40** | **9.6%** | 5 | 3 (`26,619` tok) | \$1.1239 |
+| **`ablation_bare_baseline_1b`（裸基线）** | **55.0%** (11/20) | 70.0% (14/20) | 100% (14/14) | 78.6% (11/14, `3 failed`) | 17.65 | 14.5% | 0 | 0 | \$1.0618 |
+
+- **显著反超与 Win/Loss 碾压**：`v4_harness_1b` Pass@1 反超同环境裸基线 **+25.0 pp**（**Win=5 / Loss=0**），独胜 `django__django-11790`、`django__django-12209`、`sphinx-doc__sphinx-10323`、`sphinx-doc__sphinx-10435`、`sphinx-doc__sphinx-8551`；`bash` 调用量减少 **27.4%**（`172` vs `237`），工具错误率相对下降 **33.8%**（`9.6%` vs `14.5%`），且提交的 **16/16 补丁全部通过官方判分（`test_failed=0`）**。
+- **V4 数据驱动调优闭环（`50% → 80%`）**：针对早期 Mode 1B 跑分中暴露的问题连续修复并验证生效——① 将预算阈值由 `20K×0.65` 调至 `32K×0.70` 消除早剪失忆；② 修复 `WorkspaceGuard` `"rm "`/`"del "` 子串误杀 `"form "`/`"model "`；③ 豁免 `bash` 的 `error_streak` 封锁并发起单轮 `cooldown_tools`（`sphinx-10323` 在 `seq=11` 被冷却后 `seq=12` 直接切回 `edit` 并在第 14 步 AC）；④ 检测跨 `patch_id` 的 `edit↔revert_patch` 盲目震荡（`django-12209` `seq=8` 截断空转并在第 29 步 AC）；⑤ 识别管道屏蔽测试报错及强制 `assert` 验证门控（`django-12774` 在 `seq=11` 被 `validation_gate` 拦截补齐边界断言并 AC）。
+
+---
+
+## 快速开始
+
+```powershell
+# 1. 安装依赖
+pip install -e .
+Copy-Item .env.example .env
+Copy-Item coding-agent.json.example coding-agent.json
+
+# 2. 运行 CLI / 交互对话 / 本地 HTTP+SSE 服务
+coding-agent run --mode build "Locate and fix the pagination bug."
+coding-agent run --mode plan "Review the repository architecture."
+coding-agent chat --session my-chat
+coding-agent serve --host 127.0.0.1 --port 8000
+```
+
+## 验证与评测
+
+```powershell
+# 全量单元测试（123 单测）
+python -m unittest discover -s tests -v
+
+# Provider-free E2E 回归
+python scripts/run_e2e_regression.py
+
+# 自动化评测 Harness（离线验证 / 真实模型消融实验）
+python eval/runner.py --mode mock
+python eval/runner.py --mode live --variants baseline v2_full_harness --workers 3
+
+# SWE-bench Verified-mini Mode 1A & Mode 1B 批量预测与 WSL2 Docker 判分报表
+python scripts/swebench_make_predictions.py --offline --config eval/swebench_configs/v3_light_harness.json --instance-list-file eval/swebench_subset_20.json --model-name v3_light_harness --out eval/results/swebench/phase1_n20/v3_light_harness.predictions.jsonl --workers 4 --resume
+python scripts/swebench_run_mode1b.py --instance-list-file eval/swebench_subset_20.json --out-dir eval/results/swebench/mode1b_n20_v3 --variants v4_harness_1b ablation_bare_baseline_1b --batch-size 5 --workers 3 --grade-workers 2
+python eval/swebench_report.py --run-dir eval/results/swebench/phase1_n20 --variants v3_light_harness v2_full_harness ablation_no_code_rag ablation_bare_baseline
+```

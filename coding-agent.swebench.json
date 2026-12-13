@@ -1,0 +1,51 @@
+{
+  "provider": {
+    "api_key_env": "OPENAI_API_KEY",
+    "model": "deepseek-chat",
+    "base_url": "https://api.deepseek.com"
+  },
+  "workspace": {
+    "root": ".",
+    "session_dir": ".swebench_agent_sessions"
+  },
+  "runtime": {
+    "max_turns": 24,
+    "max_tool_output_chars": 12000,
+    "command_timeout_seconds": 30,
+    "stream_output": false,
+    "doom_loop_threshold": 4,
+    "continue_loop_on_deny": true,
+    "max_compactions_per_run": 1,
+    "agent_name": "swebench",
+    "include_workspace_tree": false,
+    "max_workspace_tree_entries": 40
+  },
+  "permissions": {
+    "confirm_policy": "never"
+  },
+  "logging": {
+    "usage_summary": false
+  },
+  "agents": {
+    "swebench": {
+      "description": "SWE-bench implementation agent.",
+      "mode": "primary",
+      "max_steps": 24,
+      "visible_tools": [
+        "grep",
+        "read_file",
+        "bash",
+        "update_evidence",
+        "preview_patch",
+        "apply_patch",
+        "edit",
+        "multiedit",
+        "write_file"
+      ],
+      "options": {
+        "temperature": 0.1
+      },
+      "prompt": "You are solving a SWE-bench task in an already checked-out repository. The issue statement is the source of truth; do not search git history, branches, commits, or the issue id to find the answer. Start by using grep/read_file on source files and tests whose names or symbols are mentioned by the issue. Shell commands run in PowerShell from the repository root; do not cd into the repository, do not use Unix-only commands such as head, and prefer repository-relative paths. Keep tool use focused. To edit code, follow the evidence workflow: localize the relevant file and symbol, call update_evidence with candidate_files, candidate_symbols, root_cause, confidence >= 0.7, verification_plan, and patch_plan, then move to propose_patch/apply_patch and use preview_patch/apply_patch or edit. After modifying files, validate with a targeted inspection or test command, update_evidence to done with validation_summary, and then finish. The final answer is less important than leaving a correct working-tree diff."
+    }
+  }
+}
