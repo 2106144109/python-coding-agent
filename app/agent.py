@@ -7,6 +7,7 @@ from app.agents import get_agent_profile
 from app.config import AgentConfig
 from app.domain.observability import TraceHook
 from app.domain.provider import LLMClient
+from app.domain.runtime.budget import TokenBudget
 from app.domain.runtime.hooks import RuntimeHook
 from app.domain.runtime.processor import SessionProcessor
 from app.domain.session import SessionInfo, SessionStore, build_session_store
@@ -23,9 +24,14 @@ class CodingAgent:
         session_mode: Literal["build", "plan"] | None = None,
         hooks: list[RuntimeHook] | None = None,
         llm: LLMClient | None = None,
+        token_budget: TokenBudget | None = None,
     ) -> None:
         self.config = config
         self.session_mode = session_mode
+        self._injected_token_budget = token_budget
+        self.active_token_budget = token_budget if token_budget is not None else (
+            TokenBudget(config.max_total_tokens) if config.max_total_tokens > 0 else None
+        )
         self.agent_profile = get_agent_profile(config, config.agent_name)
         self.tools = ToolRegistry(
             config,
@@ -60,6 +66,7 @@ class CodingAgent:
             self.agent_profile,
             hooks=self.hooks,
             max_parallel_tools=config.max_parallel_tools,
+            token_budget=self.active_token_budget,
         )
 
 #执行一次 agent 请求。
@@ -80,6 +87,11 @@ class CodingAgent:
         self.tools.session_mode = active_mode
         self.tools.tools_locked = False
         self.tools.agent_profile = self.agent_profile
+        self.active_token_budget = (
+            self._injected_token_budget
+            if self._injected_token_budget is not None
+            else (TokenBudget(self.config.max_total_tokens) if self.config.max_total_tokens > 0 else None)
+        )
         self.processor = SessionProcessor(
             self.config,
             self.llm,
@@ -88,6 +100,7 @@ class CodingAgent:
             self.agent_profile,
             hooks=self.hooks,
             max_parallel_tools=self.config.max_parallel_tools,
+            token_budget=self.active_token_budget,
         )
         return self.processor.run(
             request=request,
@@ -141,6 +154,8 @@ class CodingAgent:
                 stats["compactions_done"] = hook.compactions_done
             elif isinstance(hook, TraceHook):
                 stats["trace_metrics"] = dict(hook.metrics)
+        if self.active_token_budget is not None:
+            stats["token_budget"] = self.active_token_budget.snapshot()
         return stats
 
 

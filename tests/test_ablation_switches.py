@@ -8,6 +8,8 @@ from pathlib import Path
 from app.agent import CodingAgent
 from app.config import AgentConfig, PromptContext, SandboxConfig
 from app.domain.code_index import RepoCodeIndex, get_cached_repo_index
+from app.domain.observability import TraceHook
+from app.domain.runtime import TokenBudget
 from app.domain.sandbox import DockerSandboxExecutor
 from app.domain.tool.registry import ToolRegistry
 from app.prompts.environment import build_environment_prompt
@@ -423,6 +425,193 @@ class AblationSwitchesAndIndexingTests(unittest.TestCase):
                 self.assertIn("bash", llm.tools_seen[4])     # Restored after 1 turn
             finally:
                 agent.tools.close()
+
+    def test_token_budget_enforces_cumulative_cap_and_supports_sharing(self) -> None:
+        class _LoopingReadLLM:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def complete(self, system_parts, messages, tools, agent_profile, **kwargs):
+                self.calls += 1
+                usage = {
+                    "input_tokens": 80,
+                    "output_tokens": 20,
+                    "total_tokens": 100,
+                    "latency_ms": 2,
+                    "estimated_cost_usd": 0.001,
+                    "model_name": "fake",
+                    "provider_family": "openai",
+                }
+                return {
+                    "mode": "tool",
+                    "tool_call_id": f"c{self.calls}",
+                    "tool_name": "read_file",
+                    "tool_arguments": {"path": "a.py", "start_line": 1, "end_line": self.calls},
+                    "message": "",
+                    "usage": usage,
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "a.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+            shared_budget = TokenBudget(max_total_tokens=200)
+            trace = TraceHook(trace_dir=ws / ".traces", enable_langfuse=False)
+            cfg = AgentConfig(
+                OPENAI_API_KEY="k",
+                WORKSPACE_DIR=ws,
+                SESSION_DIR=ws / ".s",
+                CONFIRM_POLICY="never",
+                MAX_TURNS=10,
+                MAX_TOTAL_TOKENS=200,
+                enable_evidence_gating=False,
+                enable_doom_loop=False,
+            )
+            llm = _LoopingReadLLM()
+            agent = CodingAgent(
+                cfg,
+                confirm_policy="never",
+                session_mode="build",
+                hooks=[trace],
+                llm=llm,  # type: ignore[arg-type]
+                token_budget=shared_budget,
+            )
+            try:
+                out = agent.run("Inspect a.py", session_id="budget-1", stream=False)
+                self.assertIn("cumulative token budget", out)
+                # 2 calls * 100 tokens = 200 -> stops BEFORE making call #3
+                self.assertEqual(llm.calls, 2)
+                self.assertTrue(shared_budget.exhausted)
+                self.assertEqual(shared_budget.remaining, 0)
+                stats = agent.get_runtime_stats()
+                self.assertEqual(stats["token_budget"]["total_tokens"], 200)
+                self.assertTrue(stats["token_budget"]["exhausted"])
+
+                # A second agent sharing the same exhausted TokenBudget must make 0 LLM calls
+                llm2 = _LoopingReadLLM()
+                agent2 = CodingAgent(
+                    cfg,
+                    confirm_policy="never",
+                    session_mode="build",
+                    llm=llm2,  # type: ignore[arg-type]
+                    token_budget=shared_budget,
+                )
+                try:
+                    out2 = agent2.run("Verify a.py", session_id="budget-2", stream=False)
+                    self.assertIn("cumulative token budget", out2)
+                    self.assertEqual(llm2.calls, 0)
+                finally:
+                    agent2.tools.close()
+            finally:
+                agent.tools.close()
+
+    def test_enable_doom_loop_false_disables_detection_and_cooldown(self) -> None:
+        class _RepeatedEchoLLM:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.tools_seen: list[list[str]] = []
+
+            def complete(self, system_parts, messages, tools, agent_profile, **kwargs):
+                self.calls += 1
+                self.tools_seen.append([t["function"]["name"] for t in tools])
+                usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15, "latency_ms": 1, "estimated_cost_usd": 0.0}
+                if self.calls <= 4:
+                    return {
+                        "mode": "tool",
+                        "tool_call_id": f"r{self.calls}",
+                        "tool_name": "read_file",
+                        "tool_arguments": {"path": "a.py"},
+                        "message": "",
+                        "usage": usage,
+                    }
+                return {"mode": "final", "message": "Finished without doom block.", "usage": usage}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+            cfg = AgentConfig(
+                OPENAI_API_KEY="k",
+                WORKSPACE_DIR=ws,
+                SESSION_DIR=ws / ".s",
+                CONFIRM_POLICY="never",
+                MAX_TURNS=8,
+                doom_loop_threshold=2,
+                enable_doom_loop=False,
+                enable_evidence_gating=False,
+            )
+            llm = _RepeatedEchoLLM()
+            agent = CodingAgent(cfg, confirm_policy="never", session_mode="build", llm=llm)  # type: ignore[arg-type]
+            try:
+                out = agent.run("Read repeatedly", session_id="nodoom-1", stream=False)
+                self.assertEqual(out, "Finished without doom block.")
+                self.assertEqual(llm.calls, 5)
+                for seen in llm.tools_seen:
+                    self.assertIn("read_file", seen)
+            finally:
+                agent.tools.close()
+
+    def test_exp1_ablation_configs_enforce_strict_single_variable_isolation(self) -> None:
+        from app.agents import get_agent_profile
+
+        cfg_dir = Path(__file__).resolve().parents[1] / "eval" / "swebench_configs"
+        expected = {
+            # name: (rag_disabled, compaction, max_parallel, doom_loop, post_edit_val, revert_disabled)
+            "exp1_a_baseline.json": (True, False, 1, False, False, True),
+            "exp1_b_v4_full.json": (False, True, 4, True, True, False),
+            "exp1_c_no_code_rag.json": (True, True, 4, True, True, False),
+            "exp1_d_no_compaction.json": (False, False, 4, True, True, False),
+            "exp1_e_no_parallel.json": (False, True, 1, True, True, False),
+            "exp1_f_no_doom_loop.json": (False, True, 4, False, True, False),
+            "exp1_g_no_validation_gate.json": (False, True, 4, True, False, False),
+        }
+        prompts: set[str] = set()
+        for fname, (rag_off, comp, mp, doom, val_gate, rev_off) in expected.items():
+            cfg = AgentConfig.load(config_path=cfg_dir / fname, overrides={"OPENAI_API_KEY": "k"})
+            self.assertEqual(cfg.context_window_tokens, 32000, fname)
+            self.assertEqual(cfg.max_turns, 32, fname)
+            self.assertEqual(cfg.max_total_tokens, 500000, fname)
+            self.assertEqual(cfg.storage_backend, "sqlite", fname)
+            self.assertEqual(cfg.sandbox.backend, "docker", fname)
+            self.assertEqual(cfg.enable_evidence_gating, False, fname)
+            self.assertEqual(cfg.enable_context_compaction, comp, fname)
+            self.assertEqual(cfg.max_parallel_tools, mp, fname)
+            self.assertEqual(cfg.enable_doom_loop, doom, fname)
+            self.assertEqual(cfg.require_post_edit_validation, val_gate, fname)
+            self.assertEqual("code_search" in cfg.disabled_tools, rag_off, fname)
+            self.assertEqual("repo_map" in cfg.disabled_tools, rag_off, fname)
+            self.assertEqual("revert_patch" in cfg.disabled_tools, rev_off, fname)
+            profile = get_agent_profile(cfg, cfg.agent_name)
+            self.assertEqual(profile.options.get("temperature"), 0.1, fname)
+            prompts.add(profile.prompt)
+        # All 7 groups must share the exact same unified enhanced prompt
+        self.assertEqual(len(prompts), 1)
+
+    def test_swebench_report_computes_cost_per_resolved_and_token_budget_taxonomy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            grades = run_dir / "grades"
+            grades.mkdir()
+            (run_dir / "exp1_b.predictions.jsonl").write_text(
+                json.dumps({"instance_id": "d__1", "model_name_or_path": "exp1_b", "model_patch": "diff --git a/x b/x\n"}) + "\n"
+                + json.dumps({"instance_id": "d__2", "model_name_or_path": "exp1_b", "model_patch": ""}) + "\n",
+                encoding="utf-8",
+            )
+            (run_dir / "exp1_b.meta.jsonl").write_text(
+                json.dumps({"instance_id": "d__1", "steps": 8, "total_tokens": 50000, "estimated_cost_usd": 0.02, "tool_calls": 10, "failed_tool_calls": 1, "duration_ms": 20000, "tool_counts": {"read_file": 5}, "final_status": "completed"}) + "\n"
+                + json.dumps({"instance_id": "d__2", "steps": 20, "total_tokens": 500000, "estimated_cost_usd": 0.10, "tool_calls": 20, "failed_tool_calls": 2, "duration_ms": 80000, "tool_counts": {"bash": 10}, "final_status": "token_budget_exhausted"}) + "\n",
+                encoding="utf-8",
+            )
+            (grades / "exp1_b.eval.json").write_text(
+                json.dumps({"resolved_ids": ["d__1"], "unresolved_ids": [], "completed_ids": ["d__1"], "error_ids": []}),
+                encoding="utf-8",
+            )
+            summary = build_variant_summary(run_dir, "exp1_b")
+            self.assertEqual(summary["taxonomy"]["token_budget_exhausted"], 1)
+            self.assertEqual(summary["token_budget_exhausted"], 1)
+            self.assertAlmostEqual(summary["cost_per_resolved_usd"], 0.12, places=4)
+            md = render_markdown([summary], title="Exp 1 Report")
+            self.assertIn("Cost/Resolved ($)", md)
+            self.assertIn("$0.1200", md)
+            self.assertIn("token_budget_exhausted", md)
 
 
 if __name__ == "__main__":

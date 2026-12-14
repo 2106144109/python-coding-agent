@@ -81,7 +81,7 @@ def execute_waves(
                 )
             continue
 
-        if wave.parallel and len(wave.calls) > 1:
+        if wave.parallel and len(wave.calls) > 1 and max_workers > 1:
             workers = max(1, min(max_workers, len(wave.calls)))
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = [pool.submit(executor_fn, call) for call in wave.calls]

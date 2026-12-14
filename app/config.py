@@ -55,6 +55,8 @@ class RuntimeConfig(BaseModel):
     enable_context_compaction: bool = True
     max_parallel_tools: int = 4
     max_consecutive_doom_blocks: int = 3
+    enable_doom_loop: bool = True
+    max_total_tokens: int = 0
 
 
 class PermissionsConfig(BaseModel):
@@ -161,6 +163,8 @@ class AgentConfig(BaseModel):
     enable_context_compaction: bool = Field(default=True, alias="ENABLE_CONTEXT_COMPACTION")
     max_parallel_tools: int = Field(default=4, alias="MAX_PARALLEL_TOOLS")
     max_consecutive_doom_blocks: int = Field(default=3, alias="MAX_CONSECUTIVE_DOOM_BLOCKS")
+    enable_doom_loop: bool = Field(default=True, alias="ENABLE_DOOM_LOOP")
+    max_total_tokens: int = Field(default=0, alias="MAX_TOTAL_TOKENS")
     usage_summary: bool = Field(default=True, alias="USAGE_SUMMARY")
     project_config_path: Path | None = None
     project_agents: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -467,6 +471,8 @@ def _apply_project_defaults(target: dict[str, Any], project: ProjectConfig) -> N
     target["ENABLE_CONTEXT_COMPACTION"] = project.runtime.enable_context_compaction
     target["MAX_PARALLEL_TOOLS"] = max(1, project.runtime.max_parallel_tools)
     target["MAX_CONSECUTIVE_DOOM_BLOCKS"] = max(1, project.runtime.max_consecutive_doom_blocks)
+    target["ENABLE_DOOM_LOOP"] = project.runtime.enable_doom_loop
+    target["MAX_TOTAL_TOKENS"] = max(0, project.runtime.max_total_tokens)
     target["USAGE_SUMMARY"] = project.logging.usage_summary
 
 

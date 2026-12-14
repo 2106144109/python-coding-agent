@@ -22,6 +22,7 @@ FAILURE_ORDER = (
     "test_failed",
     "doom_loop_blocked",
     "validation_blocked",
+    "token_budget_exhausted",
     "max_turns_exhausted",
     "timeout_or_runtime_error",
 )
@@ -124,6 +125,8 @@ def classify_swebench_instance(
             return "doom_loop_blocked"
         if status == "validation_required":
             return "validation_blocked"
+        if status == "token_budget_exhausted":
+            return "token_budget_exhausted"
         if status in {"max_turns", "forced_final"}:
             return "max_turns_exhausted"
         return "empty_patch"
@@ -256,6 +259,7 @@ def build_variant_summary(run_dir: Path, variant: str) -> dict[str, Any]:
         }
 
     resolved_n = sum(1 for iid in all_ids if iid in resolved_ids) if graded else 0
+    cost_per_resolved = (total_cost / resolved_n) if (graded and resolved_n > 0) else None
     return {
         "variant": variant,
         "graded": graded,
@@ -273,7 +277,10 @@ def build_variant_summary(run_dir: Path, variant: str) -> dict[str, Any]:
         "avg_output_tokens": (total_output / n) if n else 0.0,
         "tool_error_rate_pct": (total_tool_err / total_tools * 100.0) if total_tools else 0.0,
         "p95_duration_s": _p95(durations) / 1000.0,
+        "max_turns_exhausted": int(taxonomy.get("max_turns_exhausted", 0)),
+        "token_budget_exhausted": int(taxonomy.get("token_budget_exhausted", 0)),
         "total_cost_usd": total_cost,
+        "cost_per_resolved_usd": cost_per_resolved,
         "prunes_done": total_prunes,
         "compactions_done": total_compactions,
         "tokens_saved_by_prune": total_tokens_saved,
@@ -290,17 +297,18 @@ def render_markdown(summaries: list[dict[str, Any]], *, title: str) -> str:
         "",
         "## 1. 主消融对比表（Main Ablation Comparison）",
         "",
-        "| Variant | Resolved (Pass@1) | Patch Rate | Apply Rate | Avg Steps | Avg Tokens | Tool Err Rate | P95 Latency | CodeRAG Calls | Prune/Compact | Total Cost ($) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Variant | Resolved (Pass@1) | Patch Rate | Apply Rate | Avg Steps | Avg Tokens | Tool Err Rate | P95 Latency | Max Turns | CodeRAG Calls | Prune/Compact | Cost/Resolved ($) | Total Cost ($) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for s in summaries:
         res_cell = f"**{s['resolved_pct']:.1f}%** ({s['resolved']}/{s['total']})" if s["graded"] else f"_pending_ (0/{s['total']})"
         apply_cell = f"{s['apply_rate_pct']:.1f}% ({s['applied_ok']}/{s['with_patch']})" if (s["graded"] and s["with_patch"]) else "N/A"
+        cpr_cell = f"${s['cost_per_resolved_usd']:.4f}" if s.get("cost_per_resolved_usd") is not None else "N/A"
         lines.append(
             f"| `{s['variant']}` | {res_cell} | {s['patch_rate_pct']:.1f}% ({s['with_patch']}/{s['total']}) | "
             f"{apply_cell} | {s['avg_steps']:.2f} | {s['avg_tokens']:.0f} | "
-            f"{s['tool_error_rate_pct']:.1f}% | {s['p95_duration_s']:.1f}s | "
-            f"{s['code_rag_calls']} | {s['prunes_done']}/{s['compactions_done']} | ${s['total_cost_usd']:.4f} |"
+            f"{s['tool_error_rate_pct']:.1f}% | {s['p95_duration_s']:.1f}s | {s['max_turns_exhausted']} | "
+            f"{s['code_rag_calls']} | {s['prunes_done']}/{s['compactions_done']} | {cpr_cell} | ${s['total_cost_usd']:.4f} |"
         )
 
     lines.extend(["", "## 2. Failure Taxonomy 失败归因分布", ""])

@@ -9,6 +9,7 @@ from typing import Literal
 from app.agents import AgentProfile
 from app.config import AgentConfig, PromptContext, ToolResult
 from app.domain.provider import LLMClient
+from app.domain.runtime.budget import TokenBudget
 from app.domain.runtime.events import get_runtime_event_broker
 from app.domain.runtime.hooks import (
     DoomLoopDetector,
@@ -63,6 +64,7 @@ class SessionProcessor:
         *,
         hooks: list[RuntimeHook] | None = None,
         max_parallel_tools: int = 4,
+        token_budget: TokenBudget | None = None,
     ) -> None:
         self.config = config
         self.llm = llm
@@ -75,6 +77,9 @@ class SessionProcessor:
         self.hooks = HookRunner(hooks)
         self.doom_loop = DoomLoopDetector(exact_threshold=config.doom_loop_threshold)
         self.max_parallel_tools = max(1, max_parallel_tools)
+        self.token_budget = token_budget if token_budget is not None else (
+            TokenBudget(config.max_total_tokens) if config.max_total_tokens > 0 else None
+        )
         self._evidence_lock = threading.Lock()
         self._history_lock = threading.Lock()
 
@@ -127,6 +132,15 @@ class SessionProcessor:
                 if self._consume_abort(session_id):
                     return self._finish_run(session_id, "Run aborted.", status="aborted", publish_aborted=True)
 
+                if self.token_budget is not None and self.token_budget.exhausted:
+                    snap = self.token_budget.snapshot()
+                    msg = (
+                        f"Stopped after reaching cumulative token budget "
+                        f"({snap['total_tokens']}/{snap['max_total_tokens']} tokens)."
+                    )
+                    self.events.publish("session.budget.exhausted", session_id=session_id, **snap)
+                    return self._finish_run(session_id, msg, status="token_budget_exhausted")
+
                 self.tools.tools_locked = step == max_steps - 1
                 record = self.sessions.load_record(session_id)
                 self.tools.set_evidence_state(
@@ -136,7 +150,7 @@ class SessionProcessor:
                 prompt = self._build_prompt(state, max_steps_reached=self.tools.tools_locked, evidence=record.info.evidence)
                 chat_messages = message_to_chat_records(record.messages)
                 active_tools = self.tools.describe()
-                if state.cooldown_tools and not self.tools.tools_locked:
+                if self.config.enable_doom_loop and state.cooldown_tools and not self.tools.tools_locked:
                     filtered_tools = [
                         item
                         for item in active_tools
@@ -178,6 +192,19 @@ class SessionProcessor:
                 mode = str(reply.get("mode", "final"))
                 message = str(reply.get("message", "")).strip()
                 usage = self._reply_usage(reply)
+                if self.token_budget is not None and usage:
+                    if isinstance(usage, dict):
+                        self.token_budget.record(
+                            input_tokens=int(usage.get("input_tokens", 0) or 0),
+                            output_tokens=int(usage.get("output_tokens", 0) or 0),
+                            total_tokens=int(usage.get("total_tokens", 0) or 0),
+                        )
+                    else:
+                        self.token_budget.record(
+                            input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
+                            output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
+                            total_tokens=int(getattr(usage, "total_tokens", 0) or 0),
+                        )
 
                 if mode == "final" and self.config.enable_evidence_gating and record.info.evidence.requires_validation():
                     state.blocked_reason = self._validation_block_message(record)
@@ -272,8 +299,11 @@ class SessionProcessor:
                         return hook_override
 
                     # 2. Doom loop detection (exact repeat, A-B-A-B oscillation, error streak)
-                    with self._history_lock:
-                        doom_match = self.doom_loop.check(tool_history, call.tool_name, call.arguments)
+                    if self.config.enable_doom_loop:
+                        with self._history_lock:
+                            doom_match = self.doom_loop.check(tool_history, call.tool_name, call.arguments)
+                    else:
+                        doom_match = None
                     if doom_match is not None:
                         state.tool_repeat_warning = doom_match.reason
                         guard_result = self.tools.guard_doom_loop(
