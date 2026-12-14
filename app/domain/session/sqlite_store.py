@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -36,45 +37,56 @@ class SQLiteSessionStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS sessions (
-                    id TEXT PRIMARY KEY,
-                    parent_session_id TEXT,
-                    mode TEXT NOT NULL,
-                    agent_name TEXT,
-                    evidence_phase TEXT NOT NULL,
-                    awaiting_input INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL,
-                    info_json TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
-                CREATE INDEX IF NOT EXISTS idx_sessions_phase ON sessions(evidence_phase);
+        last_exc: sqlite3.OperationalError | None = None
+        for attempt in range(5):
+            try:
+                with self._lock, self._connect() as conn:
+                    conn.executescript(
+                        """
+                        CREATE TABLE IF NOT EXISTS sessions (
+                            id TEXT PRIMARY KEY,
+                            parent_session_id TEXT,
+                            mode TEXT NOT NULL,
+                            agent_name TEXT,
+                            evidence_phase TEXT NOT NULL,
+                            awaiting_input INTEGER NOT NULL DEFAULT 0,
+                            updated_at TEXT NOT NULL,
+                            info_json TEXT NOT NULL
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+                        CREATE INDEX IF NOT EXISTS idx_sessions_phase ON sessions(evidence_phase);
 
-                CREATE TABLE IF NOT EXISTS messages (
-                    id TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    seq INTEGER NOT NULL,
-                    role TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    PRIMARY KEY (session_id, id),
-                    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-                );
-                CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq ASC);
-                """
-            )
+                        CREATE TABLE IF NOT EXISTS messages (
+                            id TEXT NOT NULL,
+                            session_id TEXT NOT NULL,
+                            seq INTEGER NOT NULL,
+                            role TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            payload_json TEXT NOT NULL,
+                            PRIMARY KEY (session_id, id),
+                            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq ASC);
+                        """
+                    )
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt == 4:
+                    raise
+                last_exc = exc
+                time.sleep(0.1 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
 
     def _default_info(self, session_id: str) -> SessionInfo:
         return SessionInfo(
