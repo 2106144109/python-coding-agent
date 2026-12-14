@@ -1,5 +1,7 @@
 # Python Coding Agent & Agent Harness
 
+[![CI](https://github.com/2106144109/python-coding-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/2106144109/python-coding-agent/actions/workflows/ci.yml)
+
 受 `opencode` / Claude Code 启发构建的**生产级 Coding Agent 运行时与评测 Harness**（Python 3.11+）。围绕 **可控编排、安全沙箱、上下文工程、全链路可观测与自动化评测闭环** 五大工程维度设计。
 
 ---
@@ -82,17 +84,22 @@ flowchart TD
 
 ---
 
-## SWE-bench Verified-mini Mode 1B（容器内真单测闭环：`n=20 × 2`）
+## SWE-bench Verified-mini Mode 1B（容器内真单测闭环：完整 `50/50`，共 100 次 Run）
 
-将工具 `bash` 切入官方 SWE-bench Linux 容器 `/testbed`（`conda activate testbed`、`--network none`、`--memory 2g`、`--cpus 2.0`、`--pids-limit 128`、`max_turns=32`），对比具备 **Wave 并行 + AST/BM25 RAG + 3 层压缩 + 后验测试门控 + 单轮工具冷却 + `edit↔revert_patch` 震荡识别** 的 `v4_harness_1b` 与同容器内串行 `ablation_bare_baseline_1b`（[详细逐题报告](docs/swebench_mode1b_report.md)）：
+将工具 `bash` 切入官方 SWE-bench Linux 容器 `/testbed`（`conda activate testbed`、`--network none`、`--memory 2g`、`--cpus 2.0`、`--pids-limit 128`、`max_turns=32`），在 **Dev-20 调优集**与**零代码/零调参的 Held-out-30 严格未见泛化集**上完成完整 **50/50** 基准评测，对比具备 **Wave 并行 + AST/BM25 RAG + 3 层压缩 + 后验测试门控 + 单轮工具冷却 + `edit↔revert_patch` 震荡识别** 的 `v4_harness_1b` 与同容器串行 `ablation_bare_baseline_1b`（[完整 50 题三口径报告](docs/swebench_full50_report.md) | [Dev-20 逐题报告](docs/swebench_mode1b_report.md)）：
 
-| Variant（Mode 1B 消融配置） | Resolved (Pass@1) | Patch Rate | Apply Rate | 提交精准率 | Avg Steps | Tool Err Rate | CodeRAG | Prune | Total Cost |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`v4_harness_1b`（完整 Harness）** | **80.0%** (16/20) | **80.0%** (16/20) | **100%** (16/16) | **100%** (16/16, `0 failed`) | **16.40** | **9.6%** | 5 | 3 (`26,619` tok) | \$1.1239 |
-| **`ablation_bare_baseline_1b`（裸基线）** | **55.0%** (11/20) | 70.0% (14/20) | 100% (14/14) | 78.6% (11/14, `3 failed`) | 17.65 | 14.5% | 0 | 0 | \$1.0618 |
+| Split | Variant（Mode 1B 消融配置） | Resolved (Pass@1) | Patch Rate | Apply Rate | 提交精准率 | Avg Steps | Tool Err Rate | Bash Calls | Prune | Total Cost* |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Dev-20** | **`v4_harness_1b`**（完整 Harness） | **80.0%** (16/20) | **80.0%** (16/20) | **100%** (16/16) | **100%** (16/16, `0 failed`) | **16.40** | **9.6%** | **172** | 3 (`26,619`t) | \$1.1239 |
+| Dev-20 | `ablation_bare_baseline_1b`（裸基线） | 55.0% (11/20) | 70.0% (14/20) | 100% (14/14) | 78.6% (11/14, `3 failed`) | 17.65 | 14.5% | 237 | 0 | \$1.0618 |
+| **Held-out-30** | **`v4_harness_1b`**（零调参泛化） | **50.0%** (15/30) | **80.0%** (24/30) | **100%** (24/24) | 62.5% (15/24) | 21.60 | **11.1%** | **368** | 5 (`41,223`t) | \$2.4749 |
+| Held-out-30 | `ablation_bare_baseline_1b`（裸基线） | 43.3% (13/30) | 56.7% (17/30) | 100% (17/17) | 76.5% (13/17) | 19.60 | 11.7% | 421 | 0 | \$1.9301 |
+| **Full-50** | **`v4_harness_1b`（完整 50/50）** | **62.0%** (31/50) | **80.0%** (40/50) | **100%** (40/40) | **77.5%** (31/40) | 19.52 | **10.6%** | **540** | 8 (`67,842`t) | \$3.5988 |
+| Full-50 | `ablation_bare_baseline_1b`（完整 50/50） | **48.0%** (24/50) | 62.0% (31/50) | 100% (31/31) | 77.4% (24/31) | 18.82 | 12.8% | 658 | 0 | \$2.9919 |
 
-- **显著反超与 Win/Loss 碾压**：`v4_harness_1b` Pass@1 反超同环境裸基线 **+25.0 pp**（**Win=5 / Loss=0**），独胜 `django__django-11790`、`django__django-12209`、`sphinx-doc__sphinx-10323`、`sphinx-doc__sphinx-10435`、`sphinx-doc__sphinx-8551`；`bash` 调用量减少 **27.4%**（`172` vs `237`），工具错误率相对下降 **33.8%**（`9.6%` vs `14.5%`），且提交的 **16/16 补丁全部通过官方判分（`test_failed=0`）**。
-- **V4 数据驱动调优闭环（`50% → 80%`）**：针对早期 Mode 1B 跑分中暴露的问题连续修复并验证生效——① 将预算阈值由 `20K×0.65` 调至 `32K×0.70` 消除早剪失忆；② 修复 `WorkspaceGuard` `"rm "`/`"del "` 子串误杀 `"form "`/`"model "`；③ 豁免 `bash` 的 `error_streak` 封锁并发起单轮 `cooldown_tools`（`sphinx-10323` 在 `seq=11` 被冷却后 `seq=12` 直接切回 `edit` 并在第 14 步 AC）；④ 检测跨 `patch_id` 的 `edit↔revert_patch` 盲目震荡（`django-12209` `seq=8` 截断空转并在第 29 步 AC）；⑤ 识别管道屏蔽测试报错及强制 `assert` 验证门控（`django-12774` 在 `seq=11` 被 `validation_gate` 拦截补齐边界断言并 AC）。
+- **完整 50 题稳定领先（+14.0 pp，Win=9 / Loss=2）**：在全部 50 题（100 次运行、0 基础设施报错、71/71 非空补丁 100% Apply）上，`v4_harness_1b` 整体反超同环境基线 **+14.0 pp（31/50 vs 24/50）**；按仓库拆分，Django 达到 **72.0% vs 64.0%（+8.0 pp）**，Sphinx 达到 **52.0% vs 32.0%（+20.0 pp）**；`max_turns_exhausted` 耗尽率减半以上（**8 题 vs 17 题，-52.9%**），`bash` 调用量减少 **17.9%**（`540` vs `658`），工具错误率由 `12.8%` 降至 **`10.6%`**。
+- **Dev-20 调优与 Held-out-30 泛化双验证**：在 Dev-20 上实现 **80.0% vs 55.0%（Win=5 / Loss=0，`test_failed=0`）**；迁移至完全未见且 Sphinx 难度骤增（基线由 50% 降至 20.0%）的 Held-out-30 上，零改动下仍保持 **+6.7 pp（50.0% vs 43.3%，Win=4 / Loss=2）** 及高难 Sphinx 子集 **+13.3 pp（33.3% vs 20.0%）** 的稳定优势。
+- **数据驱动的 6 项工程闭环**：① 预算阈值由 `20K×0.65` 调至 `32K×0.70` 消除早剪失忆；② 修复 `WorkspaceGuard` `"rm "`/`"del "` 子串误杀 `"form "`/`"model "`；③ 豁免 `bash` 的 `error_streak` 封锁并发起单轮 `cooldown_tools`（`sphinx-10323` 在 `seq=11` 被冷却后 `seq=12` 切回 `edit` 并在第 14 步 AC）；④ 检测跨 `patch_id` 的 `edit↔revert_patch` 震荡（`django-12209` `seq=8` 截断空转并在第 29 步 AC）；⑤ 识别管道屏蔽测试报错及强制 `assert` 验证门控（`django-12774` 在 `seq=11` 被拦截补齐边界断言并 AC）；⑥ 在 `swebench_run_mode1b.py` 新增**批前镜像预拉（Pre-Pull）**消除冷拉超时造成的评估顺序偏差。
 
 ---
 

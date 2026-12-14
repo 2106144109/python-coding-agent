@@ -26,7 +26,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.swebench_grade_batches import cleanup_swebench_images, merge_grade_reports  # noqa: E402
-from scripts.swebench_make_predictions import load_instance_list_file  # noqa: E402
+from scripts.swebench_make_predictions import (  # noqa: E402
+    ensure_docker_image,
+    load_instance_list_file,
+    swebench_remote_image,
+)
 
 
 def to_wsl_path(win_path: Path) -> str:
@@ -96,6 +100,22 @@ def main() -> int:
 
     for b_idx, batch_ids in enumerate(batches, start=1):
         print(f"\n==================== MODE 1B BATCH {b_idx}/{len(batches)}: {batch_ids} ====================", flush=True)
+        # Pre-pull missing Docker images before ANY variant starts so variant 1 never pays cold-pull order bias.
+        pending_for_batch: list[str] = []
+        for iid in batch_ids:
+            needs_run = False
+            for v in args.variants:
+                done_ids = {str(r["instance_id"]) for r in read_jsonl(out_dir / f"{v}.predictions.jsonl") if r.get("instance_id")}
+                if iid not in done_ids:
+                    needs_run = True
+                    break
+            if needs_run:
+                pending_for_batch.append(iid)
+        for iid in pending_for_batch:
+            img = swebench_remote_image(iid)
+            print(f"[batch {b_idx}] Pre-pulling {img}...", flush=True)
+            ensure_docker_image(img, pull_if_missing=True)
+
         for v in args.variants:
             cfg_path = PROJECT_ROOT / "eval" / "swebench_configs" / f"{v}.json"
             if not cfg_path.exists():
