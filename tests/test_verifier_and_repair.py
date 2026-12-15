@@ -672,6 +672,12 @@ class VerifierAndRepairTests(unittest.TestCase):
         # Bug Fix #2: repair stopped at repair_max_steps=2 (NOT agent_profile.max_steps=32!)
         self.assertEqual(llm.repair_calls, 2)
 
+        # Pseudocode ellipsis guard: failed_test containing "..." must NOT be treated as runnable shell command
+        from app.domain.runtime.verifier import _looks_like_runnable_command
+
+        self.assertFalse(_looks_like_runnable_command('python -c "... class Abs: ... assert True"'))
+        self.assertTrue(_looks_like_runnable_command('python -c "import calc; assert calc.add(1, 2) == 3"'))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -370,6 +370,8 @@ def build_verifier_prompt(
             "- NEVER run `git` commands (`git diff`/`git status` fail in Docker; the full candidate diff is already shown above).",
             "- Be step- and token-efficient (finish in 3–5 steps): inspect the diff/code, run 1–2 combined verification bash calls, and return your final JSON verdict immediately once evidence is clear.",
             "- Only output `verdict: \"FAIL\"` when you have reproducible failure evidence (`failed_test` + concrete `evidence`) or a clear source-line specification contradiction.",
+            "- Scope discipline: only return `FAIL` for defects that directly violate the original issue specification, break existing repository tests, or fail valid preserved failure evidence — do NOT invent out-of-scope feature requests beyond the issue.",
+            "- In `failed_test`, write either an exact self-contained runnable command (NEVER use `...` placeholders or ellipses) or a pytest/unittest test name.",
             "- If uncertain or lacking conclusive evidence, output `verdict: \"UNCERTAIN\"`.",
             "- Respond at the end with ONLY a single JSON object matching this exact schema:",
             "```json",
@@ -651,7 +653,7 @@ class IndependentVerifier:
 
 def _looks_like_runnable_command(text: str) -> bool:
     cmd = (text or "").strip()
-    if not cmd or "\n" in cmd:
+    if not cmd or "\n" in cmd or "..." in cmd:
         return False
     lowered = cmd.lower()
     if re.match(r"^(?:pytest|py\.test|python3?|./tests/runtests\.py|tests/runtests\.py|tox)\b", lowered):
