@@ -57,6 +57,11 @@ class RuntimeConfig(BaseModel):
     max_consecutive_doom_blocks: int = 3
     enable_doom_loop: bool = True
     max_total_tokens: int = 0
+    max_total_steps: int = 0
+    enforce_preflight_budget: bool = False
+    max_output_tokens_per_call: int = 0
+    min_output_tokens_for_call: int = 256
+    enable_candidate_patch_tracking: bool = False
 
 
 class PermissionsConfig(BaseModel):
@@ -165,6 +170,11 @@ class AgentConfig(BaseModel):
     max_consecutive_doom_blocks: int = Field(default=3, alias="MAX_CONSECUTIVE_DOOM_BLOCKS")
     enable_doom_loop: bool = Field(default=True, alias="ENABLE_DOOM_LOOP")
     max_total_tokens: int = Field(default=0, alias="MAX_TOTAL_TOKENS")
+    max_total_steps: int = Field(default=0, alias="MAX_TOTAL_STEPS")
+    enforce_preflight_budget: bool = Field(default=False, alias="ENFORCE_PREFLIGHT_BUDGET")
+    max_output_tokens_per_call: int = Field(default=0, alias="MAX_OUTPUT_TOKENS_PER_CALL")
+    min_output_tokens_for_call: int = Field(default=256, alias="MIN_OUTPUT_TOKENS_FOR_CALL")
+    enable_candidate_patch_tracking: bool = Field(default=False, alias="ENABLE_CANDIDATE_PATCH_TRACKING")
     usage_summary: bool = Field(default=True, alias="USAGE_SUMMARY")
     project_config_path: Path | None = None
     project_agents: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -473,6 +483,11 @@ def _apply_project_defaults(target: dict[str, Any], project: ProjectConfig) -> N
     target["MAX_CONSECUTIVE_DOOM_BLOCKS"] = max(1, project.runtime.max_consecutive_doom_blocks)
     target["ENABLE_DOOM_LOOP"] = project.runtime.enable_doom_loop
     target["MAX_TOTAL_TOKENS"] = max(0, project.runtime.max_total_tokens)
+    target["MAX_TOTAL_STEPS"] = max(0, project.runtime.max_total_steps)
+    target["ENFORCE_PREFLIGHT_BUDGET"] = project.runtime.enforce_preflight_budget
+    target["MAX_OUTPUT_TOKENS_PER_CALL"] = max(0, project.runtime.max_output_tokens_per_call)
+    target["MIN_OUTPUT_TOKENS_FOR_CALL"] = max(1, project.runtime.min_output_tokens_for_call)
+    target["ENABLE_CANDIDATE_PATCH_TRACKING"] = project.runtime.enable_candidate_patch_tracking
     target["USAGE_SUMMARY"] = project.logging.usage_summary
 
 

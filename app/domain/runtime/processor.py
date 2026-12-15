@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import json
 import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from app.agents import AgentProfile
 from app.config import AgentConfig, PromptContext, ToolResult
 from app.domain.provider import LLMClient
-from app.domain.runtime.budget import TokenBudget
+from app.domain.runtime.budget import BudgetReservation, TokenBudget
+from app.domain.runtime.candidate_state import (
+    MUTATING_TOOLS,
+    VERIFICATION_TOOLS,
+    CandidatePatchTracker,
+)
 from app.domain.runtime.events import get_runtime_event_broker
 from app.domain.runtime.hooks import (
     DoomLoopDetector,
@@ -34,7 +40,7 @@ from app.message_v2 import (
     utc_now_iso,
 )
 from app.prompt_builder import build_system_prompt
-from app.session_compaction import SessionCompactionService
+from app.session_compaction import SessionCompactionService, estimate_context_tokens, estimate_text_tokens
 from app.session_summary import SessionSummaryService
 
 
@@ -65,6 +71,7 @@ class SessionProcessor:
         hooks: list[RuntimeHook] | None = None,
         max_parallel_tools: int = 4,
         token_budget: TokenBudget | None = None,
+        candidate_tracker: CandidatePatchTracker | None = None,
     ) -> None:
         self.config = config
         self.llm = llm
@@ -78,8 +85,17 @@ class SessionProcessor:
         self.doom_loop = DoomLoopDetector(exact_threshold=config.doom_loop_threshold)
         self.max_parallel_tools = max(1, max_parallel_tools)
         self.token_budget = token_budget if token_budget is not None else (
-            TokenBudget(config.max_total_tokens) if config.max_total_tokens > 0 else None
+            TokenBudget(
+                config.max_total_tokens,
+                max_total_steps=config.max_total_steps,
+                max_output_tokens_per_call=config.max_output_tokens_per_call,
+                min_output_tokens=config.min_output_tokens_for_call,
+            )
+            if (config.max_total_tokens > 0 or config.max_total_steps > 0)
+            else None
         )
+        self.candidate_tracker = candidate_tracker
+        self.last_candidate_tracker: CandidatePatchTracker | None = candidate_tracker
         self._evidence_lock = threading.Lock()
         self._history_lock = threading.Lock()
 
@@ -118,6 +134,15 @@ class SessionProcessor:
             self.sessions.append_message(session_id, user_message)
             self.events.publish("session.message.user", session_id=session_id, text=request)
 
+            active_tracker = self.candidate_tracker
+            if active_tracker is None and self.config.enable_candidate_patch_tracking:
+                active_tracker = CandidatePatchTracker(
+                    workspace=self.config.resolved_workspace,
+                    session_root=self.config.resolved_session_dir,
+                    session_id=session_id,
+                )
+            self.last_candidate_tracker = active_tracker
+
             max_steps = self.agent_profile.max_steps or self.config.max_turns
             for step in range(max_steps):
                 step_ctx = StepContext(
@@ -134,9 +159,14 @@ class SessionProcessor:
 
                 if self.token_budget is not None and self.token_budget.exhausted:
                     snap = self.token_budget.snapshot()
+                    step_detail = (
+                        f", steps={snap['steps']}/{snap['max_total_steps']}"
+                        if snap["max_total_steps"] > 0
+                        else ""
+                    )
                     msg = (
                         f"Stopped after reaching cumulative token budget "
-                        f"({snap['total_tokens']}/{snap['max_total_tokens']} tokens)."
+                        f"({snap['total_tokens']}/{snap['max_total_tokens']} tokens{step_detail})."
                     )
                     self.events.publish("session.budget.exhausted", session_id=session_id, **snap)
                     return self._finish_run(session_id, msg, status="token_budget_exhausted")
@@ -160,18 +190,41 @@ class SessionProcessor:
                     if filtered_tools:
                         active_tools = filtered_tools
                     state.cooldown_tools.clear()
+                self.tools.token_budget = self.token_budget
                 self.hooks.before_llm(step_ctx, prompt, chat_messages, active_tools)
+                reservation: BudgetReservation | None = None
+                if self.token_budget is not None and self.config.enforce_preflight_budget:
+                    est_in = self._estimate_call_input_tokens(prompt, chat_messages, active_tools)
+                    req_out = self.agent_profile.options.get("max_tokens")
+                    reservation = self.token_budget.reserve(
+                        est_in,
+                        requested_max_tokens=int(req_out) if isinstance(req_out, int) else None,
+                        min_output_tokens=self.config.min_output_tokens_for_call,
+                        role=self._budget_role(),
+                    )
+                    if reservation is None:
+                        snap = self.token_budget.snapshot()
+                        msg = (
+                            f"Stopped before LLM call due to preflight budget guard "
+                            f"(estimated_input={est_in}, remaining_tokens={snap['remaining_tokens']}, "
+                            f"remaining_steps={snap['remaining_steps']})."
+                        )
+                        self.events.publish("session.budget.exhausted", session_id=session_id, preflight=True, **snap)
+                        return self._finish_run(session_id, msg, status="token_budget_exhausted")
+                call_profile = self._apply_output_cap(self.agent_profile, reservation)
                 try:
                     reply = self.llm.complete(
                         prompt,
                         chat_messages,
                         active_tools,
-                        self.agent_profile,
+                        call_profile,
                         stream=stream,
                         on_text_delta=on_text_delta,
                         tool_choice="none" if not active_tools else "auto",
                     )
                 except Exception as exc:
+                    if self.token_budget is not None:
+                        self.token_budget.release(reservation)
                     if (
                         self.config.enable_context_compaction
                         and self._is_context_overflow(exc)
@@ -192,19 +245,7 @@ class SessionProcessor:
                 mode = str(reply.get("mode", "final"))
                 message = str(reply.get("message", "")).strip()
                 usage = self._reply_usage(reply)
-                if self.token_budget is not None and usage:
-                    if isinstance(usage, dict):
-                        self.token_budget.record(
-                            input_tokens=int(usage.get("input_tokens", 0) or 0),
-                            output_tokens=int(usage.get("output_tokens", 0) or 0),
-                            total_tokens=int(usage.get("total_tokens", 0) or 0),
-                        )
-                    else:
-                        self.token_budget.record(
-                            input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
-                            output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
-                            total_tokens=int(getattr(usage, "total_tokens", 0) or 0),
-                        )
+                self._record_budget_usage(reservation, usage, role=self._budget_role(), count_step=True)
 
                 if mode == "final" and self.config.enable_evidence_gating and record.info.evidence.requires_validation():
                     state.blocked_reason = self._validation_block_message(record)
@@ -258,8 +299,9 @@ class SessionProcessor:
                     return self._finish_run(session_id, result, status="validation_required")
 
                 if self.tools.tools_locked and (mode != "final" or self._contains_dsml(message) or self._looks_incomplete(message)):
-                    final_message = self._force_final_response(session_id, request)
-                    assistant = self._build_final_message(session_id, user_message.id, final_message, usage)
+                    final_message, forced_usage = self._force_final_response(session_id, request, step_ctx=step_ctx)
+                    combined_usage = self._merge_usage(usage, forced_usage)
+                    assistant = self._build_final_message(session_id, user_message.id, final_message, combined_usage)
                     self.sessions.append_message(session_id, assistant)
                     self.summary.summarize(session_id)
                     self.events.publish("session.message.assistant", session_id=session_id, text=final_message)
@@ -327,7 +369,11 @@ class SessionProcessor:
                             self.hooks.after_tool(step_ctx, call, guard_result)
                             return guard_result
 
-                    # 3. Execute tool via ToolRegistry
+                    # 3. Capture pre-edit baseline for candidate patch tracking, then execute tool
+                    if active_tracker is not None and call.tool_name in MUTATING_TOOLS:
+                        target_path = self._resolve_mutated_path(call.tool_name, call.arguments)
+                        if target_path:
+                            active_tracker.capture_baseline_before_edit(target_path)
                     tool_context = self.tools.make_context(session_id, chat_messages)
                     result = self.tools.execute(call.tool_name, call.arguments, tool_context)
                     if result.ok:
@@ -444,6 +490,46 @@ class SessionProcessor:
                             and not piped_test_failed
                         ):
                             state.post_edit_validated = True
+
+                # Record candidate patch snapshots and failure evidence (opt-in)
+                if active_tracker is not None:
+                    rem_steps_loop = max(0, max_steps - (step + 1))
+                    if self.token_budget is not None and self.token_budget.remaining_steps is not None:
+                        rem_steps_eff = min(rem_steps_loop, self.token_budget.remaining_steps)
+                    else:
+                        rem_steps_eff = rem_steps_loop
+                    for call, tool_result in non_skipped:
+                        if tool_result.ok and call.tool_name in MUTATING_TOOLS:
+                            touched: list[str] = []
+                            meta_path = tool_result.metadata.get("path") if tool_result.metadata else None
+                            if isinstance(meta_path, str) and meta_path:
+                                touched.append(meta_path)
+                            arg_path = self._resolve_mutated_path(call.tool_name, call.arguments)
+                            if arg_path and arg_path not in touched:
+                                touched.append(arg_path)
+                            active_tracker.record_candidate_version(
+                                step=step + 1,
+                                tool_name=call.tool_name,
+                                touched_paths=touched,
+                                token_budget=self.token_budget,
+                                remaining_steps_override=rem_steps_eff,
+                            )
+                        elif call.tool_name in VERIFICATION_TOOLS:
+                            cmd = (
+                                str(call.arguments.get("command", ""))
+                                if call.tool_name in {"bash", "run_shell"}
+                                else f"run_unittest {call.arguments.get('pattern', '')}".strip()
+                            )
+                            raw_rc = tool_result.metadata.get("returncode") if tool_result.metadata else None
+                            rc = int(raw_rc) if isinstance(raw_rc, int) else None
+                            active_tracker.record_verification_execution(
+                                step=step + 1,
+                                tool=call.tool_name,
+                                command=cmd,
+                                tool_ok=tool_result.ok,
+                                returncode=rc,
+                                output=tool_result.content,
+                            )
 
                 # Recoverable write/finalization blocks feed guidance back into the next turn
                 for call, tool_result in executed:
@@ -643,8 +729,118 @@ class SessionProcessor:
         text = str(exc).lower()
         return "maximum context length" in text or "context length" in text or "prompt is too long" in text
 
-    def _force_final_response(self, session_id: str, request: str) -> str:
+    def _budget_role(self) -> str:
+        if self.agent_profile.mode == "subagent":
+            return f"subagent:{self.agent_profile.name}"
+        return "primary"
+
+    def _resolve_mutated_path(self, tool_name: str, arguments: dict[str, object]) -> str | None:
+        if tool_name in {"edit", "multiedit", "write_file"}:
+            raw = arguments.get("path")
+            return str(raw) if raw else None
+        if tool_name == "apply_patch":
+            patch_id = str(arguments.get("patch_id", "") or "").strip()
+            pending = self.tools.pending_patches.get(patch_id)
+            return pending.path if pending is not None else None
+        if tool_name == "revert_patch":
+            patch_id = str(arguments.get("patch_id", "") or "").strip()
+            if not patch_id and self.tools.applied_patches:
+                patch_id = list(self.tools.applied_patches)[-1]
+            applied = self.tools.applied_patches.get(patch_id)
+            return applied.path if applied is not None else None
+        return None
+
+    def _estimate_call_input_tokens(
+        self,
+        prompt: list[str],
+        chat_messages: list[dict[str, Any]],
+        active_tools: list[dict[str, object]],
+    ) -> int:
+        base = estimate_context_tokens(prompt, chat_messages)
+        if active_tools:
+            base += estimate_text_tokens(json.dumps(active_tools, ensure_ascii=False))
+        return base
+
+    def _apply_output_cap(
+        self,
+        profile: AgentProfile,
+        reservation: BudgetReservation | None,
+    ) -> AgentProfile:
+        cap: int | None = None
+        if reservation is not None and reservation.max_output_tokens is not None:
+            cap = reservation.max_output_tokens
+        if self.config.max_output_tokens_per_call > 0:
+            cap = min(cap, self.config.max_output_tokens_per_call) if cap is not None else self.config.max_output_tokens_per_call
+        req_out = profile.options.get("max_tokens")
+        if isinstance(req_out, int) and req_out > 0 and cap is not None:
+            cap = min(cap, req_out)
+        if cap is None:
+            return profile
+        return profile.model_copy(update={"options": {**dict(profile.options), "max_tokens": max(1, int(cap))}})
+
+    def _record_budget_usage(
+        self,
+        reservation: BudgetReservation | None,
+        usage: dict[str, Any] | None,
+        *,
+        role: str,
+        count_step: bool = True,
+    ) -> None:
+        if self.token_budget is None:
+            return
+        if not usage:
+            if reservation is not None:
+                self.token_budget.commit(reservation, role=role, count_step=count_step)
+            return
+        if isinstance(usage, dict):
+            in_tok = int(usage.get("input_tokens", 0) or 0)
+            out_tok = int(usage.get("output_tokens", 0) or 0)
+            tot_tok = int(usage.get("total_tokens", 0) or 0)
+            cost = float(usage.get("estimated_cost_usd", 0.0) or 0.0)
+        else:
+            in_tok = int(getattr(usage, "input_tokens", 0) or 0)
+            out_tok = int(getattr(usage, "output_tokens", 0) or 0)
+            tot_tok = int(getattr(usage, "total_tokens", 0) or 0)
+            cost = float(getattr(usage, "estimated_cost_usd", 0.0) or 0.0)
+        self.token_budget.commit(
+            reservation,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+            estimated_cost_usd=cost,
+            count_step=count_step,
+            role=role,
+        )
+
+    def _merge_usage(
+        self,
+        first: dict[str, Any] | None,
+        second: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if not second:
+            return first
+        if not first:
+            return dict(second)
+        merged = dict(first)
+        for key in ("input_tokens", "output_tokens", "total_tokens", "latency_ms", "retry_attempts"):
+            merged[key] = int(first.get(key, 0) or 0) + int(second.get(key, 0) or 0)
+        merged["estimated_cost_usd"] = round(
+            float(first.get("estimated_cost_usd", 0.0) or 0.0)
+            + float(second.get("estimated_cost_usd", 0.0) or 0.0),
+            8,
+        )
+        return merged
+
+    def _force_final_response(
+        self,
+        session_id: str,
+        request: str,
+        *,
+        step_ctx: StepContext | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
         record = self.sessions.load_record(session_id)
+        if self.token_budget is not None and self.token_budget.exhausted:
+            return self._fallback_summary(record, request), None
         evidence_lines: list[str] = []
         for message in record.messages:
             if not isinstance(message, AssistantMessage):
@@ -677,12 +873,49 @@ class SessionProcessor:
                 ),
             }
         ]
-        reply = self.llm.complete(forced_prompt, forced_messages, [], self.agent_profile, stream=False, on_text_delta=None, tool_choice="none")
+        forced_reservation: BudgetReservation | None = None
+        if self.token_budget is not None and self.config.enforce_preflight_budget:
+            est_in = estimate_context_tokens(forced_prompt, forced_messages)
+            req_out = self.agent_profile.options.get("max_tokens")
+            forced_reservation = self.token_budget.reserve(
+                est_in,
+                requested_max_tokens=int(req_out) if isinstance(req_out, int) else None,
+                min_output_tokens=self.config.min_output_tokens_for_call,
+                role="forced_final",
+            )
+            if forced_reservation is None:
+                return self._fallback_summary(record, request), None
+        forced_profile = self._apply_output_cap(self.agent_profile, forced_reservation)
+        forced_ctx = step_ctx or StepContext(
+            session_id=session_id,
+            step=0,
+            max_steps=1,
+            active_mode="build",
+            agent_name=self.agent_profile.name,
+        )
+        self.hooks.before_llm(forced_ctx, forced_prompt, forced_messages, [])
+        try:
+            reply = self.llm.complete(
+                forced_prompt,
+                forced_messages,
+                [],
+                forced_profile,
+                stream=False,
+                on_text_delta=None,
+                tool_choice="none",
+            )
+        except Exception:
+            if self.token_budget is not None:
+                self.token_budget.release(forced_reservation)
+            raise
+        self.hooks.after_llm(forced_ctx, reply)
+        forced_usage = self._reply_usage(reply)
+        self._record_budget_usage(forced_reservation, forced_usage, role="forced_final", count_step=True)
         content = str(reply.get("message", "")).strip()
         stripped = self._strip_dsml(content).strip()
         if stripped and not self._looks_incomplete(stripped):
-            return stripped
-        return self._fallback_summary(record, request)
+            return stripped, forced_usage
+        return self._fallback_summary(record, request), forced_usage
 
     def _contains_dsml(self, content: str) -> bool:
         lowered = content.lower()

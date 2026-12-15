@@ -26,6 +26,7 @@ class ToolContext:
     execute_tool: Any = None
     persist_evidence: Any = None
     is_concurrency_safe: Any = None
+    token_budget: Any = None
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     metadata: dict[str, Any] = field(default_factory=dict)
 

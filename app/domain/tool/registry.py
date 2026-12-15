@@ -60,6 +60,7 @@ class ToolRegistry:
         self.agent_profile: AgentProfile = get_agent_profile(config, config.agent_name)
         self.evidence_state = EvidenceState()
         self.persist_evidence = None
+        self.token_budget = None
         self.pending_patches: dict[str, PendingPatch] = {}
         self.applied_patches: dict[str, AppliedPatch] = {}
         self.truncation = TruncationManager(config.resolved_session_dir)
@@ -233,6 +234,7 @@ class ToolRegistry:
             execute_tool=self.execute,
             persist_evidence=self.persist_evidence,
             is_concurrency_safe=self.is_concurrency_safe,
+            token_budget=self.token_budget,
             sandbox=self.config.sandbox,
         )
 

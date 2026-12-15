@@ -8,6 +8,7 @@ from app.config import AgentConfig
 from app.domain.observability import TraceHook
 from app.domain.provider import LLMClient
 from app.domain.runtime.budget import TokenBudget
+from app.domain.runtime.candidate_state import CandidatePatchTracker
 from app.domain.runtime.hooks import RuntimeHook
 from app.domain.runtime.processor import SessionProcessor
 from app.domain.session import SessionInfo, SessionStore, build_session_store
@@ -25,13 +26,14 @@ class CodingAgent:
         hooks: list[RuntimeHook] | None = None,
         llm: LLMClient | None = None,
         token_budget: TokenBudget | None = None,
+        candidate_tracker: CandidatePatchTracker | None = None,
     ) -> None:
         self.config = config
         self.session_mode = session_mode
         self._injected_token_budget = token_budget
-        self.active_token_budget = token_budget if token_budget is not None else (
-            TokenBudget(config.max_total_tokens) if config.max_total_tokens > 0 else None
-        )
+        self.active_token_budget = self._resolve_token_budget(config, token_budget)
+        self._injected_candidate_tracker = candidate_tracker
+        self.active_candidate_tracker: CandidatePatchTracker | None = candidate_tracker
         self.agent_profile = get_agent_profile(config, config.agent_name)
         self.tools = ToolRegistry(
             config,
@@ -40,6 +42,7 @@ class CodingAgent:
             session_mode="build" if session_mode is None else session_mode,
         )
         self.tools.agent_profile = self.agent_profile
+        self.tools.token_budget = self.active_token_budget
         self.llm = llm if llm is not None else LLMClient(config)
         self.sessions = build_session_store(
             config.resolved_session_dir,
@@ -67,6 +70,7 @@ class CodingAgent:
             hooks=self.hooks,
             max_parallel_tools=config.max_parallel_tools,
             token_budget=self.active_token_budget,
+            candidate_tracker=self.active_candidate_tracker,
         )
 
 #执行一次 agent 请求。
@@ -87,10 +91,12 @@ class CodingAgent:
         self.tools.session_mode = active_mode
         self.tools.tools_locked = False
         self.tools.agent_profile = self.agent_profile
-        self.active_token_budget = (
-            self._injected_token_budget
-            if self._injected_token_budget is not None
-            else (TokenBudget(self.config.max_total_tokens) if self.config.max_total_tokens > 0 else None)
+        self.active_token_budget = self._resolve_token_budget(self.config, self._injected_token_budget)
+        self.tools.token_budget = self.active_token_budget
+        self.active_candidate_tracker = self._resolve_candidate_tracker(
+            self.config,
+            self._injected_candidate_tracker,
+            session_id,
         )
         self.processor = SessionProcessor(
             self.config,
@@ -101,6 +107,7 @@ class CodingAgent:
             hooks=self.hooks,
             max_parallel_tools=self.config.max_parallel_tools,
             token_budget=self.active_token_budget,
+            candidate_tracker=self.active_candidate_tracker,
         )
         return self.processor.run(
             request=request,
@@ -110,6 +117,35 @@ class CodingAgent:
             stream=use_stream,
             on_text_delta=on_text_delta,
         )
+
+    @staticmethod
+    def _resolve_token_budget(config: AgentConfig, injected: TokenBudget | None) -> TokenBudget | None:
+        if injected is not None:
+            return injected
+        if config.max_total_tokens > 0 or config.max_total_steps > 0:
+            return TokenBudget(
+                config.max_total_tokens,
+                max_total_steps=config.max_total_steps,
+                max_output_tokens_per_call=config.max_output_tokens_per_call,
+                min_output_tokens=config.min_output_tokens_for_call,
+            )
+        return None
+
+    @staticmethod
+    def _resolve_candidate_tracker(
+        config: AgentConfig,
+        injected: CandidatePatchTracker | None,
+        session_id: str,
+    ) -> CandidatePatchTracker | None:
+        if injected is not None:
+            return injected
+        if config.enable_candidate_patch_tracking:
+            return CandidatePatchTracker(
+                workspace=config.resolved_workspace,
+                session_root=config.resolved_session_dir,
+                session_id=session_id,
+            )
+        return None
 
     def clear_session(self, session_id: str) -> None:
         self.sessions.clear(session_id)
@@ -156,6 +192,8 @@ class CodingAgent:
                 stats["trace_metrics"] = dict(hook.metrics)
         if self.active_token_budget is not None:
             stats["token_budget"] = self.active_token_budget.snapshot()
+        if self.active_candidate_tracker is not None:
+            stats["candidate_state"] = self.active_candidate_tracker.summary()
         return stats
 
 

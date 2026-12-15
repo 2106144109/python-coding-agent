@@ -86,13 +86,29 @@ class TaskTool(ToolDefinition):
 
         from app.agent import CodingAgent
 
-        subagent_config = self.config.model_copy(update={"agent_name": subagent_type})
+        if context.token_budget is not None and context.token_budget.exhausted:
+            snap = context.token_budget.snapshot()
+            return ToolResult(
+                tool=self.name,
+                ok=False,
+                content=(
+                    f"Cannot launch subagent {subagent_type}: shared cumulative budget exhausted "
+                    f"(tokens={snap['total_tokens']}/{snap['max_total_tokens']}, "
+                    f"steps={snap['steps']}/{snap['max_total_steps']})."
+                ),
+                metadata={**dict(context.metadata), "budget_exhausted": True},
+            )
+
+        subagent_config = self.config.model_copy(
+            update={"agent_name": subagent_type, "enable_candidate_patch_tracking": False}
+        )
         subagent_mode = self._derive_subagent_mode(subagent, context.session_mode)
         subagent_runner = CodingAgent(
             subagent_config,
             confirm_policy=context.confirm_policy,
             confirm_callback=self.confirm_callback,
             session_mode=subagent_mode,
+            token_budget=context.token_budget,
         )
         subagent_runner.sessions.root.mkdir(parents=True, exist_ok=True)
         subagent_session_id = task_id or f"{context.session_id}__task_{subagent_type}_{uuid.uuid4().hex[:8]}"
