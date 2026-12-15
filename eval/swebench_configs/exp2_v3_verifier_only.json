@@ -39,7 +39,7 @@
     "verifier_blind_edit_steps": 6,
     "verifier_budget_reserve_tokens": 100000,
     "verifier_step_reserve": 6,
-    "verifier_max_steps": 8,
+    "verifier_max_steps": 6,
     "repair_max_steps": 6,
     "verifier_isolated_workspace": true,
     "max_tool_output_chars": 12000,

@@ -1,0 +1,11 @@
+{
+  "description": "Experiment 2 smoke-test regression set: the 6 unique failure tasks identified in Experiment 1 (Dev-20), preserving Held-out-30 strictly unseen.",
+  "instance_ids": [
+    "django__django-11885",
+    "django__django-12774",
+    "sphinx-doc__sphinx-10435",
+    "sphinx-doc__sphinx-10466",
+    "sphinx-doc__sphinx-8551",
+    "sphinx-doc__sphinx-9230"
+  ]
+}

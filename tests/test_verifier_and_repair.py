@@ -583,6 +583,95 @@ class VerifierAndRepairTests(unittest.TestCase):
         self.assertIn("50.0% (1/2)", md)
         self.assertIn("+0 (+1 / -1)", md)
 
+    def test_repair_max_steps_overrides_profile_max_steps_and_verifier_allows_shell_checks(self) -> None:
+        # Regression test for real bugs caught in Exp2 smoke6:
+        # 1. repair_processor must honor repair_max_steps even when agent_profile.max_steps == 32
+        # 2. independent Verifier bash must NOT fail with "plan mode" on python >= / redirection scripts
+        class EndlessRepairAndShellVerifierLLM:
+            def __init__(self) -> None:
+                self.builder_calls = 0
+                self.verifier_calls = 0
+                self.repair_calls = 0
+                self.verifier_bash_outputs: list[str] = []
+
+            def complete(self, system_parts, messages, tools, agent_profile, stream=False, on_text_delta=None, tool_choice="auto"):
+                if agent_profile.name == "verifier":
+                    self.verifier_calls += 1
+                    for m in messages:
+                        if m.get("role") == "tool":
+                            self.verifier_bash_outputs.append(str(m.get("content", "")))
+                    if self.verifier_calls == 1:
+                        return {
+                            "mode": "tool",
+                            "tool_call_id": "v_probe",
+                            "tool_name": "bash",
+                            "tool_arguments": {"command": 'python -c "x = 2; assert x >= 2; print(x)"'},
+                            "message": "Running comparison probe with >=",
+                            "usage": _usage(80, 20),
+                        }
+                    return {
+                        "mode": "final",
+                        "message": json.dumps(
+                            {
+                                "verdict": "FAIL",
+                                "failure_type": "missing_edge_case",
+                                "evidence": "add(2, 3) != 5",
+                                "failed_test": 'python -c "import calc; assert calc.add(2, 3) == 5"',
+                                "suggestion": "Fix add()",
+                            }
+                        ),
+                        "usage": _usage(80, 20),
+                    }
+                is_repair = any(
+                    m.get("role") == "user" and "# Targeted Feedback Repair" in str(m.get("content", ""))
+                    for m in messages
+                )
+                if is_repair:
+                    self.repair_calls += 1
+                    if tool_choice == "none":
+                        return {"mode": "final", "message": "Repair budget reached.", "usage": _usage(60, 20)}
+                    return {
+                        "mode": "tool",
+                        "tool_call_id": f"rep_read_{self.repair_calls}",
+                        "tool_name": "read_file",
+                        "tool_arguments": {"path": "calc.py"},
+                        "message": "Reading calc.py during repair.",
+                        "usage": _usage(60, 20),
+                    }
+                self.builder_calls += 1
+                if self.builder_calls == 1:
+                    return {
+                        "mode": "tool",
+                        "tool_call_id": "b_edit",
+                        "tool_name": "edit",
+                        "tool_arguments": {"path": "calc.py", "old_text": "return a - b", "new_text": "return a * b"},
+                        "message": "Editing calc.py",
+                        "usage": _usage(80, 20),
+                    }
+                return {"mode": "final", "message": "Done.", "usage": _usage(60, 20)}
+
+        cfg = AgentConfig(
+            OPENAI_API_KEY="test-key",
+            WORKSPACE_DIR=self.tempdir,
+            MAX_TURNS=32,
+            MAX_TOTAL_TOKENS=100000,
+            ENABLE_EVIDENCE_GATING=False,
+            VERIFIER_MODE="independent_repair",
+            VERIFIER_MAX_STEPS=4,
+            REPAIR_MAX_STEPS=2,
+            project_agents={"build": {"max_steps": 32}},
+        )
+        llm = EndlessRepairAndShellVerifierLLM()
+        agent = CodingAgent(cfg, confirm_policy="never", session_mode="build", llm=llm)
+        agent.run("Fix calc.py", session_id="cap-check", stream=False)
+
+        # Bug Fix #1: >= inside python -c was NOT blocked by plan mode!
+        self.assertTrue(llm.verifier_bash_outputs)
+        self.assertNotIn("plan mode", llm.verifier_bash_outputs[0].lower())
+        self.assertIn("2", llm.verifier_bash_outputs[0])
+        # Bug Fix #2: repair stopped at repair_max_steps=2 (NOT agent_profile.max_steps=32!)
+        self.assertEqual(llm.repair_calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

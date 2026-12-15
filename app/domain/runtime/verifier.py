@@ -359,14 +359,16 @@ def build_verifier_prompt(
             _format_failure_evidences_block(unresolved_failures),
             "",
             "## 5. Mandatory Five-Point Verification Checklist",
-            "1. **Requirement consistency**: Compare the patch and actual output literally against the original issue specification and any exact formatting examples.",
-            "2. **Independent boundary & negative tests**: Run targeted read-only Python/test checks covering empty values, distinct object instances, negative cases, and edge states.",
+            "1. **Requirement consistency**: Compare the patch and actual output literally (including exact strings, whitespace, and newlines) against every specification and example in the original issue.",
+            "2. **Independent boundary & negative tests**: Run targeted read-only Python checks (e.g. `python -c` or a single-call `/tmp/verify.py` script) covering empty values, composite/multi-field cases, distinct object instances, negative cases, and edge states — never just the happy path.",
             "3. **Regression check**: Run the relevant repository test suite (`pytest` / `./tests/runtests.py` / `unittest`) WITHOUT piping through `tail`/`head` that mask non-zero exit codes.",
             "4. **Historical failure evidence audit**: Re-run unresolved historical failing commands above to rule out test weakening or false passes.",
             "5. **Fix completeness**: Inspect callers/related modules to ensure no cross-file or cross-module omission, hardcoding, or unrelated edits.",
             "",
-            "## 6. Hard Constraints & Output Format",
-            "- You are READ-ONLY: do NOT edit business code or access hidden official test suites.",
+            "## 6. Hard Constraints, Efficiency & Output Format",
+            "- You are READ-ONLY: do NOT edit repository source files or access hidden official test suites.",
+            "- NEVER run `git` commands (`git diff`/`git status` fail in Docker; the full candidate diff is already shown above).",
+            "- Be step- and token-efficient (finish in 3–5 steps): inspect the diff/code, run 1–2 combined verification bash calls, and return your final JSON verdict immediately once evidence is clear.",
             "- Only output `verdict: \"FAIL\"` when you have reproducible failure evidence (`failed_test` + concrete `evidence`) or a clear source-line specification contradiction.",
             "- If uncertain or lacking conclusive evidence, output `verdict: \"UNCERTAIN\"`.",
             "- Respond at the end with ONLY a single JSON object matching this exact schema:",
@@ -536,6 +538,10 @@ class IndependentVerifier:
                 verify_workspace = self.config.resolved_workspace
                 isolated_copy_root = None
 
+        verifier_disabled = sorted(
+            set(self.config.disabled_tools)
+            | {"write_file", "edit", "multiedit", "preview_patch", "apply_patch", "revert_patch", "task"}
+        )
         verifier_config = self.config.model_copy(
             update={
                 "agent_name": "verifier",
@@ -543,6 +549,7 @@ class IndependentVerifier:
                 "session_dir": self.config.resolved_session_dir,
                 "max_turns": max(1, self.config.verifier_max_steps),
                 "strict_visible_tools": True,
+                "disabled_tools": verifier_disabled,
                 "enable_evidence_gating": False,
                 "require_post_edit_validation": False,
                 "enable_candidate_patch_tracking": False,
@@ -550,12 +557,17 @@ class IndependentVerifier:
                 "stream_output": False,
             }
         )
-        verifier_profile = get_agent_profile(verifier_config, "verifier")
+        verifier_profile = get_agent_profile(verifier_config, "verifier").model_copy(
+            update={"max_steps": max(1, self.config.verifier_max_steps)}
+        )
+        # Use build mode for bash so read-only /tmp verification scripts and python heredocs are not falsely
+        # blocked by plan-mode shell regexes; write tools remain triple-locked (invisible + disabled + denied),
+        # and workspace integrity is byte-verified via isolated copy + restore_workspace_integrity().
         verifier_tools = ToolRegistry(
             verifier_config,
             confirm_policy=self.confirm_policy,
             confirm_callback=None,
-            session_mode="plan",
+            session_mode="build",
         )
         verifier_tools.agent_profile = verifier_profile
         verifier_tools.token_budget = self.token_budget
@@ -605,8 +617,8 @@ class IndependentVerifier:
             raw_output = processor.run(
                 request=prompt_text,
                 session_id=verifier_session_id,
-                previous_mode="plan",
-                active_mode="plan",
+                previous_mode="build",
+                active_mode="build",
                 stream=False,
                 on_text_delta=None,
             )

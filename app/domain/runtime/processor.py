@@ -1043,6 +1043,9 @@ class SessionProcessor:
         )
         from app.domain.observability import TraceHook
 
+        repair_profile = self.agent_profile.model_copy(
+            update={"max_steps": max(1, self.config.repair_max_steps)}
+        )
         repair_hooks = [h for h in self.hooks._hooks if not isinstance(h, TraceHook)]
         repair_hooks.append(TraceHook(trace_dir=self.config.resolved_session_dir / "traces"))
         repair_processor = SessionProcessor(
@@ -1050,7 +1053,7 @@ class SessionProcessor:
             self.llm,
             self.tools,
             self.sessions,
-            self.agent_profile,
+            repair_profile,
             hooks=repair_hooks,
             max_parallel_tools=self.max_parallel_tools,
             token_budget=self.token_budget,

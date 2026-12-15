@@ -280,9 +280,22 @@ class CandidatePatchTracker:
             after_text = (after_raw or b"").decode("utf-8", errors="replace").splitlines(keepends=True)
             from_label = "/dev/null" if before_raw is None else f"a/{rel}"
             to_label = "/dev/null" if after_raw is None else f"b/{rel}"
-            chunk = "".join(difflib.unified_diff(before_text, after_text, fromfile=from_label, tofile=to_label))
-            if chunk:
-                diff_chunks.append(f"diff --git a/{rel} b/{rel}\n{chunk}")
+            raw_lines = list(difflib.unified_diff(before_text, after_text, fromfile=from_label, tofile=to_label))
+            if raw_lines:
+                normalized_lines: list[str] = []
+                for line in raw_lines:
+                    if line.endswith("\n"):
+                        normalized_lines.append(line)
+                    else:
+                        normalized_lines.append(line + "\n")
+                        if not line.startswith(("--- ", "+++ ", "@@ ")):
+                            normalized_lines.append("\\ No newline at end of file\n")
+                header = f"diff --git a/{rel} b/{rel}\n"
+                if before_raw is None:
+                    header += "new file mode 100644\n"
+                elif after_raw is None:
+                    header += "deleted file mode 100644\n"
+                diff_chunks.append(header + "".join(normalized_lines))
         return changed_files, "".join(diff_chunks)
 
     def record_candidate_version(
