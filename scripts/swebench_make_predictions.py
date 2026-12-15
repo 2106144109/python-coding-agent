@@ -757,6 +757,11 @@ def main() -> int:
 
     out_path = Path(args.out).resolve()
     meta_path = Path(args.meta_out).resolve() if args.meta_out else default_meta_path(out_path)
+    pre_verifier_out_path = (
+        out_path.with_name(out_path.name[: -len(".predictions.jsonl")] + ".pre_verifier.predictions.jsonl")
+        if out_path.name.endswith(".predictions.jsonl")
+        else out_path.with_suffix(".pre_verifier.jsonl")
+    )
     safe_model = safe_instance_dir_name(args.model_name)
     session_dir = Path(args.session_dir).resolve() if args.session_dir else (out_path.parent / "sessions" / safe_model)
     trace_dir = session_dir / "traces"
@@ -767,6 +772,8 @@ def main() -> int:
             out_path.unlink()
         if meta_path.exists():
             meta_path.unlink()
+        if pre_verifier_out_path.exists():
+            pre_verifier_out_path.unlink()
     elif out_path.exists():
         if not args.resume:
             raise SystemExit(f"Output already exists: {out_path}. Pass --resume or --overwrite.")
@@ -778,6 +785,12 @@ def main() -> int:
             if meta_path.exists():
                 existing_meta = load_existing_jsonl(meta_path)
                 rewrite_jsonl(meta_path, [m for m in existing_meta if str(m.get("instance_id", "")) in kept_ids])
+            if pre_verifier_out_path.exists():
+                existing_pre = load_existing_jsonl(pre_verifier_out_path)
+                rewrite_jsonl(
+                    pre_verifier_out_path,
+                    [p for p in existing_pre if str(p.get("instance_id", "")) in kept_ids],
+                )
             done_ids = kept_ids
             log(f"[resume] Keeping {len(kept_preds)} non-empty predictions; retrying empty ones.")
         else:
@@ -925,7 +938,12 @@ def main() -> int:
             "model_name_or_path": args.model_name,
             "model_patch": patch,
         }
-        meta_row = {
+        budget_stats = runtime_stats.get("token_budget") if isinstance(runtime_stats.get("token_budget"), dict) else {}
+        use_budget_totals = bool(budget_stats) and int(budget_stats.get("total_tokens", 0) or 0) > 0
+        raw_verifier = runtime_stats.get("verifier_summary") if isinstance(runtime_stats.get("verifier_summary"), dict) else None
+        candidate_state = runtime_stats.get("candidate_state") if isinstance(runtime_stats.get("candidate_state"), dict) else None
+
+        meta_row: dict[str, Any] = {
             "instance_id": instance_id,
             "variant": args.model_name,
             "repo": repo,
@@ -937,15 +955,20 @@ def main() -> int:
             "wall_duration_ms": wall_ms,
             "duration_ms": trace_info["duration_ms"] or wall_ms,
             "final_status": trace_info["final_status"],
-            "steps": trace_info["steps"],
-            "llm_calls": trace_info["llm_calls"],
+            "steps": int(budget_stats.get("steps", 0) or 0) if use_budget_totals else trace_info["steps"],
+            "llm_calls": int(budget_stats.get("calls", 0) or 0) if use_budget_totals else trace_info["llm_calls"],
             "tool_calls": trace_info["tool_calls"],
             "failed_tool_calls": trace_info["failed_tool_calls"],
             "skipped_tool_calls": trace_info["skipped_tool_calls"],
-            "input_tokens": trace_info["input_tokens"],
-            "output_tokens": trace_info["output_tokens"],
-            "total_tokens": trace_info["total_tokens"],
-            "estimated_cost_usd": round(trace_info["estimated_cost_usd"], 8),
+            "input_tokens": int(budget_stats.get("input_tokens", 0) or 0) if use_budget_totals else trace_info["input_tokens"],
+            "output_tokens": int(budget_stats.get("output_tokens", 0) or 0) if use_budget_totals else trace_info["output_tokens"],
+            "total_tokens": int(budget_stats.get("total_tokens", 0) or 0) if use_budget_totals else trace_info["total_tokens"],
+            "estimated_cost_usd": round(
+                float(budget_stats.get("estimated_cost_usd", 0.0) or 0.0)
+                if use_budget_totals
+                else float(trace_info["estimated_cost_usd"]),
+                8,
+            ),
             "retry_attempts": trace_info["retry_attempts"],
             "fallbacks": trace_info["fallbacks"],
             "prunes_done": int(runtime_stats.get("prunes_done", 0) or 0),
@@ -961,6 +984,19 @@ def main() -> int:
             "trace_path": str(trace_file),
             "log_path": str(agent_log),
         }
+        if budget_stats.get("by_role"):
+            meta_row["budget_by_role"] = budget_stats["by_role"]
+        if candidate_state is not None:
+            meta_row["candidate_state"] = candidate_state
+        if raw_verifier is not None:
+            pre_diff = str(raw_verifier.get("pre_verifier_diff", "") or "")
+            meta_row["verifier_summary"] = {k: v for k, v in raw_verifier.items() if k != "pre_verifier_diff"}
+            pre_row = {
+                "instance_id": instance_id,
+                "model_name_or_path": f"{args.model_name}__pre_verifier",
+                "model_patch": pre_diff if raw_verifier.get("invoked") else patch,
+            }
+            write_jsonl_row(pre_verifier_out_path, pre_row)
         write_jsonl_row(out_path, pred_row)
         write_jsonl_row(meta_path, meta_row)
 

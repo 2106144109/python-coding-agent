@@ -62,6 +62,16 @@ class RuntimeConfig(BaseModel):
     max_output_tokens_per_call: int = 0
     min_output_tokens_for_call: int = 256
     enable_candidate_patch_tracking: bool = False
+    verifier_mode: Literal["off", "self_reflect", "independent_judge_only", "independent_repair"] = "off"
+    verifier_max_invocations: int = 1
+    verifier_max_repairs: int = 1
+    verifier_stagnation_bash_turns: int = 6
+    verifier_blind_edit_steps: int = 6
+    verifier_budget_reserve_tokens: int = 100000
+    verifier_step_reserve: int = 6
+    verifier_max_steps: int = 8
+    repair_max_steps: int = 6
+    verifier_isolated_workspace: bool = True
 
 
 class PermissionsConfig(BaseModel):
@@ -175,6 +185,19 @@ class AgentConfig(BaseModel):
     max_output_tokens_per_call: int = Field(default=0, alias="MAX_OUTPUT_TOKENS_PER_CALL")
     min_output_tokens_for_call: int = Field(default=256, alias="MIN_OUTPUT_TOKENS_FOR_CALL")
     enable_candidate_patch_tracking: bool = Field(default=False, alias="ENABLE_CANDIDATE_PATCH_TRACKING")
+    verifier_mode: Literal["off", "self_reflect", "independent_judge_only", "independent_repair"] = Field(
+        default="off",
+        alias="VERIFIER_MODE",
+    )
+    verifier_max_invocations: int = Field(default=1, alias="VERIFIER_MAX_INVOCATIONS")
+    verifier_max_repairs: int = Field(default=1, alias="VERIFIER_MAX_REPAIRS")
+    verifier_stagnation_bash_turns: int = Field(default=6, alias="VERIFIER_STAGNATION_BASH_TURNS")
+    verifier_blind_edit_steps: int = Field(default=6, alias="VERIFIER_BLIND_EDIT_STEPS")
+    verifier_budget_reserve_tokens: int = Field(default=100000, alias="VERIFIER_BUDGET_RESERVE_TOKENS")
+    verifier_step_reserve: int = Field(default=6, alias="VERIFIER_STEP_RESERVE")
+    verifier_max_steps: int = Field(default=8, alias="VERIFIER_MAX_STEPS")
+    repair_max_steps: int = Field(default=6, alias="REPAIR_MAX_STEPS")
+    verifier_isolated_workspace: bool = Field(default=True, alias="VERIFIER_ISOLATED_WORKSPACE")
     usage_summary: bool = Field(default=True, alias="USAGE_SUMMARY")
     project_config_path: Path | None = None
     project_agents: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -488,6 +511,16 @@ def _apply_project_defaults(target: dict[str, Any], project: ProjectConfig) -> N
     target["MAX_OUTPUT_TOKENS_PER_CALL"] = max(0, project.runtime.max_output_tokens_per_call)
     target["MIN_OUTPUT_TOKENS_FOR_CALL"] = max(1, project.runtime.min_output_tokens_for_call)
     target["ENABLE_CANDIDATE_PATCH_TRACKING"] = project.runtime.enable_candidate_patch_tracking
+    target["VERIFIER_MODE"] = project.runtime.verifier_mode
+    target["VERIFIER_MAX_INVOCATIONS"] = max(0, project.runtime.verifier_max_invocations)
+    target["VERIFIER_MAX_REPAIRS"] = max(0, project.runtime.verifier_max_repairs)
+    target["VERIFIER_STAGNATION_BASH_TURNS"] = max(1, project.runtime.verifier_stagnation_bash_turns)
+    target["VERIFIER_BLIND_EDIT_STEPS"] = max(1, project.runtime.verifier_blind_edit_steps)
+    target["VERIFIER_BUDGET_RESERVE_TOKENS"] = max(0, project.runtime.verifier_budget_reserve_tokens)
+    target["VERIFIER_STEP_RESERVE"] = max(0, project.runtime.verifier_step_reserve)
+    target["VERIFIER_MAX_STEPS"] = max(1, project.runtime.verifier_max_steps)
+    target["REPAIR_MAX_STEPS"] = max(1, project.runtime.repair_max_steps)
+    target["VERIFIER_ISOLATED_WORKSPACE"] = project.runtime.verifier_isolated_workspace
     target["USAGE_SUMMARY"] = project.logging.usage_summary
 
 

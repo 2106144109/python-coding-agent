@@ -100,7 +100,7 @@ class TaskTool(ToolDefinition):
             )
 
         subagent_config = self.config.model_copy(
-            update={"agent_name": subagent_type, "enable_candidate_patch_tracking": False}
+            update={"agent_name": subagent_type, "enable_candidate_patch_tracking": False, "verifier_mode": "off"}
         )
         subagent_mode = self._derive_subagent_mode(subagent, context.session_mode)
         subagent_runner = CodingAgent(

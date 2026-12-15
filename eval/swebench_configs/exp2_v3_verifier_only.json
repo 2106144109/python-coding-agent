@@ -1,0 +1,99 @@
+{
+  "provider": {
+    "api_key_env": "OPENAI_API_KEY",
+    "model": "deepseek-chat",
+    "base_url": "https://api.deepseek.com",
+    "max_retries": 3,
+    "retry_base_delay_seconds": 1.0
+  },
+  "workspace": {
+    "root": ".",
+    "session_dir": ".swebench_agent_sessions/exp2_v3_verifier_only",
+    "storage_backend": "sqlite"
+  },
+  "sandbox": {
+    "backend": "docker",
+    "docker_image": "python:3.12-slim",
+    "memory_limit": "2g",
+    "cpu_limit": "2.0",
+    "pids_limit": 128,
+    "network_mode": "none",
+    "read_only_root": false,
+    "workspace_mount": "/testbed",
+    "fallback_to_host": false,
+    "shell_executable": "/bin/bash",
+    "env_setup_command": "source /opt/miniconda3/bin/activate && conda activate testbed"
+  },
+  "runtime": {
+    "max_turns": 32,
+    "max_total_tokens": 500000,
+    "max_total_steps": 40,
+    "enforce_preflight_budget": true,
+    "max_output_tokens_per_call": 4096,
+    "min_output_tokens_for_call": 256,
+    "enable_candidate_patch_tracking": true,
+    "verifier_mode": "independent_judge_only",
+    "verifier_max_invocations": 1,
+    "verifier_max_repairs": 0,
+    "verifier_stagnation_bash_turns": 6,
+    "verifier_blind_edit_steps": 6,
+    "verifier_budget_reserve_tokens": 100000,
+    "verifier_step_reserve": 6,
+    "verifier_max_steps": 8,
+    "repair_max_steps": 6,
+    "verifier_isolated_workspace": true,
+    "max_tool_output_chars": 12000,
+    "command_timeout_seconds": 60,
+    "stream_output": false,
+    "doom_loop_threshold": 4,
+    "continue_loop_on_deny": true,
+    "max_consecutive_doom_blocks": 6,
+    "enable_doom_loop": true,
+    "max_compactions_per_run": 3,
+    "context_window_tokens": 32000,
+    "compaction_trigger_ratio": 0.7,
+    "agent_name": "exp2_v3_verifier_only",
+    "include_workspace_tree": false,
+    "max_workspace_tree_entries": 40,
+    "strict_visible_tools": true,
+    "disabled_tools": [
+      "update_evidence",
+      "preview_patch",
+      "apply_patch"
+    ],
+    "enable_evidence_gating": false,
+    "require_post_edit_validation": true,
+    "enable_context_compaction": true,
+    "max_parallel_tools": 4
+  },
+  "permissions": {
+    "confirm_policy": "never"
+  },
+  "logging": {
+    "usage_summary": false
+  },
+  "agents": {
+    "exp2_v3_verifier_only": {
+      "description": "Exp2 V3: Full V4 Harness + Independent Read-Only Verifier (judge only, no repair) under unified 500K budget.",
+      "mode": "primary",
+      "max_steps": 32,
+      "visible_tools": [
+        "repo_map",
+        "code_search",
+        "read_file",
+        "grep",
+        "glob",
+        "ls",
+        "bash",
+        "edit",
+        "multiedit",
+        "write_file",
+        "revert_patch"
+      ],
+      "options": {
+        "temperature": 0.1
+      },
+      "prompt": "You are solving a SWE-bench issue in an already checked-out Python repository. The issue statement is the source of truth; NEVER run git commands (host alternates fail in Docker). Start by locating the relevant source files and tests using your available search and file-reading tools (prefer read_file with start_line/end_line over dumping whole files in shell). Reserve bash (ephemeral --rm Linux Docker at /testbed, conda testbed preactivated, network disabled; use Linux POSIX syntax) for running tests and single-call /tmp or python -c checks. Note: existing repo tests often pass BEFORE your fix because they do not test the reported bug yet! Reproduce the failing bug and boundary edge cases with python -c \"... assert ...\", apply a minimal, strictly scoped edit (edit/multiedit/write_file), then run BOTH the targeted repository test suite (./tests/runtests.py --parallel 1 <module> or pytest -q tests/<file>.py) AND your bug/edge-case assert check after your final edit. Never modify existing test assertions to mask a mismatch. Leave clean unstaged changes in the working tree and finish concisely."
+    }
+  }
+}

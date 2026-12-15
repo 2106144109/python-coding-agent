@@ -97,6 +97,7 @@ def main() -> int:
     print(f"Mode 1B | Instances: {len(instance_ids)} | Variants: {args.variants} | Batches: {len(batches)} (size={args.batch_size})", flush=True)
 
     batch_reports_by_variant: dict[str, list[Path]] = {v: [] for v in args.variants}
+    pre_verifier_reports_by_variant: dict[str, list[Path]] = {v: [] for v in args.variants}
 
     for b_idx, batch_ids in enumerate(batches, start=1):
         print(f"\n==================== MODE 1B BATCH {b_idx}/{len(batches)}: {batch_ids} ====================", flush=True)
@@ -153,17 +154,16 @@ def main() -> int:
         if args.skip_grade:
             continue
 
-        # Grade all variants for this batch while the 5 images are cached locally in Docker Desktop
-        for v in args.variants:
-            run_id = f"{args.run_prefix}_b{b_idx}_{v}"
-            expected_report = batches_dir / f"{v}.{run_id}.json"
-            batch_reports_by_variant[v].append(expected_report)
+        # Grade all variants (plus any pre_verifier candidate snapshots) while the 5 images are cached locally
+        def _grade_prediction_file(grade_label: str, pred_file: Path, report_bucket: list[Path]) -> None:
+            run_id = f"{args.run_prefix}_b{b_idx}_{grade_label}"
+            expected_report = batches_dir / f"{grade_label}.{run_id}.json"
+            report_bucket.append(expected_report)
             if expected_report.exists():
                 print(f"[grade skip] Already exists: {expected_report.name}", flush=True)
-                continue
+                return
 
-            pred_path = out_dir / f"{v}.predictions.jsonl"
-            by_id = {str(r["instance_id"]): r for r in read_jsonl(pred_path) if r.get("instance_id")}
+            by_id = {str(r["instance_id"]): r for r in read_jsonl(pred_file) if r.get("instance_id")}
             sub_rows = [by_id[iid] for iid in batch_ids if iid in by_id]
             non_empty = [r for r in sub_rows if str(r.get("model_patch", "")).strip()]
             empty_ids = [str(r["instance_id"]) for r in sub_rows if not str(r.get("model_patch", "")).strip()]
@@ -178,10 +178,10 @@ def main() -> int:
                     "error_ids": [],
                 }
                 expected_report.write_text(json.dumps(stub, indent=2) + "\n", encoding="utf-8", newline="\n")
-                print(f"[grade batch {b_idx}] {v}: all empty -> stub written", flush=True)
-                continue
+                print(f"[grade batch {b_idx}] {grade_label}: all empty -> stub written", flush=True)
+                return
 
-            batch_pred_file = batches_dir / f"{v}.b{b_idx}.predictions.jsonl"
+            batch_pred_file = batches_dir / f"{grade_label}.b{b_idx}.predictions.jsonl"
             write_jsonl(batch_pred_file, sub_rows)
             wsl_batches_dir = to_wsl_path(batches_dir)
             wsl_pred_file = to_wsl_path(batch_pred_file)
@@ -204,10 +204,19 @@ def main() -> int:
                     f"--max_workers {args.grade_workers} --cache_level instance --run_id {shlex.quote(run_id)}"
                 ),
             ]
-            print(f"[grade batch {b_idx}] WSL2 Docker grading {v} ({len(non_empty)}/{len(sub_rows)})...", flush=True)
+            print(f"[grade batch {b_idx}] WSL2 Docker grading {grade_label} ({len(non_empty)}/{len(sub_rows)})...", flush=True)
             gproc = subprocess.run(wsl_cmd, check=False)
             if gproc.returncode != 0 or not expected_report.exists():
-                print(f"[warn] Grade batch {b_idx} variant={v} rc={gproc.returncode} report_exists={expected_report.exists()}", flush=True)
+                print(
+                    f"[warn] Grade batch {b_idx} label={grade_label} rc={gproc.returncode} report_exists={expected_report.exists()}",
+                    flush=True,
+                )
+
+        for v in args.variants:
+            _grade_prediction_file(v, out_dir / f"{v}.predictions.jsonl", batch_reports_by_variant[v])
+            pre_pred_path = out_dir / f"{v}.pre_verifier.predictions.jsonl"
+            if pre_pred_path.exists():
+                _grade_prediction_file(f"{v}__pre_verifier", pre_pred_path, pre_verifier_reports_by_variant[v])
 
         if not args.no_prune:
             removed = cleanup_swebench_images()
@@ -224,6 +233,16 @@ def main() -> int:
                 f"unresolved={merged['unresolved_instances']} empty={merged['empty_patch_instances']} err={merged['error_instances']}",
                 flush=True,
             )
+            if pre_verifier_reports_by_variant[v]:
+                pre_label = f"{v}__pre_verifier"
+                pre_merged_path = grades_dir / f"{pre_label}.eval.json"
+                pre_total_n = len(read_jsonl(out_dir / f"{v}.pre_verifier.predictions.jsonl"))
+                pre_merged = merge_grade_reports(pre_label, pre_verifier_reports_by_variant[v], pre_merged_path, pre_total_n)
+                print(
+                    f"  {pre_label:26s} -> resolved={pre_merged['resolved_instances']}/{pre_merged['total_instances']} "
+                    f"(pre-verifier baseline)",
+                    flush=True,
+                )
 
         subprocess.run(
             [

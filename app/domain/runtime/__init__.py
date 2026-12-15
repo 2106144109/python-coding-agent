@@ -17,6 +17,14 @@ from app.domain.runtime.hooks import (
 )
 from app.domain.runtime.processor import ProcessorState, SessionProcessor
 from app.domain.runtime.scheduler import ExecutionWave, execute_waves, partition_waves
+from app.domain.runtime.verifier import (
+    IndependentVerifier,
+    VerifierRunSummary,
+    VerifierTriggerEvaluator,
+    VerifierVerdict,
+    evaluate_repair_improvement,
+    parse_verifier_verdict,
+)
 
 __all__ = [
     "BudgetReservation",
@@ -27,6 +35,7 @@ __all__ = [
     "ExecutionWave",
     "FailureEvidenceRecord",
     "HookRunner",
+    "IndependentVerifier",
     "ProcessorState",
     "RollbackResult",
     "RuntimeEvent",
@@ -38,7 +47,12 @@ __all__ = [
     "TestExecutionRecord",
     "TokenBudget",
     "ToolCallRequest",
+    "VerifierRunSummary",
+    "VerifierTriggerEvaluator",
+    "VerifierVerdict",
+    "evaluate_repair_improvement",
     "execute_waves",
     "get_runtime_event_broker",
+    "parse_verifier_verdict",
     "partition_waves",
 ]

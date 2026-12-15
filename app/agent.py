@@ -139,7 +139,7 @@ class CodingAgent:
     ) -> CandidatePatchTracker | None:
         if injected is not None:
             return injected
-        if config.enable_candidate_patch_tracking:
+        if config.enable_candidate_patch_tracking or config.verifier_mode != "off":
             return CandidatePatchTracker(
                 workspace=config.resolved_workspace,
                 session_root=config.resolved_session_dir,
@@ -194,6 +194,8 @@ class CodingAgent:
             stats["token_budget"] = self.active_token_budget.snapshot()
         if self.active_candidate_tracker is not None:
             stats["candidate_state"] = self.active_candidate_tracker.summary()
+        if self.processor.last_verifier_summary is not None:
+            stats["verifier_summary"] = self.processor.last_verifier_summary.to_dict(include_diff=True)
         return stats
 
 

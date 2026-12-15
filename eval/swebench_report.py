@@ -53,12 +53,16 @@ def _find_eval_json(run_dir: Path, variant: str) -> Path | None:
         f"{variant}.*.json",
         f"*{variant}*.json",
     ]
+    is_pre = variant.endswith("__pre_verifier")
     for root in search_roots:
         for pat in patterns:
             matches = sorted(
                 p
                 for p in root.glob(pat)
-                if p.is_file() and not p.name.endswith(".jsonl") and "subset" not in p.name
+                if p.is_file()
+                and not p.name.endswith(".jsonl")
+                and "subset" not in p.name
+                and (is_pre or "__pre_verifier" not in p.name)
             )
             for m in matches:
                 try:
@@ -260,6 +264,13 @@ def build_variant_summary(run_dir: Path, variant: str) -> dict[str, Any]:
 
     resolved_n = sum(1 for iid in all_ids if iid in resolved_ids) if graded else 0
     cost_per_resolved = (total_cost / resolved_n) if (graded and resolved_n > 0) else None
+    verifier_metrics = build_verifier_metrics(
+        run_dir,
+        variant,
+        metas=metas,
+        final_resolved_ids=resolved_ids,
+        graded=graded,
+    )
     return {
         "variant": variant,
         "graded": graded,
@@ -287,7 +298,125 @@ def build_variant_summary(run_dir: Path, variant: str) -> dict[str, Any]:
         "code_rag_calls": total_code_rag_calls,
         "tool_counts": dict(sorted(agg_tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
         "taxonomy": taxonomy,
+        "verifier_metrics": verifier_metrics,
         "per_instance": per_instance,
+    }
+
+
+def build_verifier_metrics(
+    run_dir: Path,
+    variant: str,
+    *,
+    metas: dict[str, dict[str, Any]],
+    final_resolved_ids: set[str],
+    graded: bool,
+) -> dict[str, Any] | None:
+    """Compute Error Detection Rate, False Rejection Rate, Repair Conversion Rate, and Net Gain."""
+    verifier_rows = {
+        iid: meta["verifier_summary"]
+        for iid, meta in metas.items()
+        if isinstance(meta.get("verifier_summary"), dict)
+    }
+    if not verifier_rows:
+        return None
+
+    pre_eval_path = _find_eval_json(run_dir, f"{variant}__pre_verifier")
+    pre_graded = pre_eval_path is not None
+    pre_resolved_ids: set[str] = set()
+    if pre_eval_path is not None:
+        try:
+            pre_data = json.loads(pre_eval_path.read_text(encoding="utf-8"))
+            pre_resolved_ids = set(pre_data.get("resolved_ids", []))
+        except Exception:
+            pre_graded = False
+
+    invoked = 0
+    pass_count = 0
+    fail_count = 0
+    uncertain_count = 0
+    repair_attempted = 0
+    rolled_back = 0
+    triggers: dict[str, int] = {}
+    role_tokens: dict[str, int] = {}
+
+    tp = 0  # buggy pre-patch detected as FAIL
+    fn = 0  # buggy pre-patch missed (PASS / UNCERTAIN)
+    fp = 0  # passing pre-patch falsely rejected as FAIL
+    tn = 0  # passing pre-patch accepted / retained
+    converted = 0  # TP whose final patch passes hidden tests
+    newly_resolved = 0  # pre failed -> final passed
+    regressed = 0  # pre passed -> final failed
+
+    for iid, meta in metas.items():
+        by_role = meta.get("budget_by_role")
+        if isinstance(by_role, dict):
+            for role, bucket in by_role.items():
+                if isinstance(bucket, dict):
+                    role_tokens[role] = role_tokens.get(role, 0) + int(bucket.get("total_tokens", 0) or 0)
+
+    for iid, vs in verifier_rows.items():
+        if not vs.get("invoked"):
+            continue
+        invoked += 1
+        trig = str(vs.get("trigger_reason") or "unknown")
+        triggers[trig] = triggers.get(trig, 0) + 1
+        verdict = str(vs.get("verdict") or "UNCERTAIN").upper()
+        if verdict == "PASS":
+            pass_count += 1
+        elif verdict == "FAIL":
+            fail_count += 1
+        else:
+            uncertain_count += 1
+        if vs.get("repair_attempted"):
+            repair_attempted += 1
+        if vs.get("rolled_back"):
+            rolled_back += 1
+
+        if graded and pre_graded:
+            pre_ok = iid in pre_resolved_ids
+            final_ok = iid in final_resolved_ids
+            if not pre_ok and verdict == "FAIL":
+                tp += 1
+                if final_ok:
+                    converted += 1
+            elif not pre_ok and verdict != "FAIL":
+                fn += 1
+            elif pre_ok and verdict == "FAIL":
+                fp += 1
+            else:
+                tn += 1
+
+            if not pre_ok and final_ok:
+                newly_resolved += 1
+            elif pre_ok and not final_ok:
+                regressed += 1
+
+    edr = (tp / (tp + fn) * 100.0) if (graded and pre_graded and (tp + fn) > 0) else None
+    frr = (fp / (fp + tn) * 100.0) if (graded and pre_graded and (fp + tn) > 0) else None
+    rcr = (converted / tp * 100.0) if (graded and pre_graded and tp > 0) else None
+    net_gain = (newly_resolved - regressed) if (graded and pre_graded) else None
+
+    return {
+        "pre_graded": pre_graded,
+        "invoked": invoked,
+        "pass_count": pass_count,
+        "fail_count": fail_count,
+        "uncertain_count": uncertain_count,
+        "repair_attempted": repair_attempted,
+        "rolled_back": rolled_back,
+        "tp": tp,
+        "fn": fn,
+        "fp": fp,
+        "tn": tn,
+        "converted": converted,
+        "newly_resolved": newly_resolved,
+        "regressed": regressed,
+        "error_detection_rate_pct": edr,
+        "false_rejection_rate_pct": frr,
+        "repair_conversion_rate_pct": rcr,
+        "net_gain": net_gain,
+        "triggers": triggers,
+        "role_tokens": role_tokens,
     }
 
 
@@ -322,6 +451,29 @@ def render_markdown(summaries: list[dict[str, Any]], *, title: str) -> str:
         for s in summaries:
             vals = " | ".join(str(s["taxonomy"].get(c, 0)) for c in all_cats)
             lines.append(f"| `{s['variant']}` | {vals} |")
+
+    if any(s.get("verifier_metrics") for s in summaries):
+        lines.extend(
+            [
+                "",
+                "## 2.5 Verifier 独立验证与反馈修复指标",
+                "",
+                "| Variant | Invoked | PASS / FAIL / UNCERTAIN | Error Detection Rate | False Rejection Rate | Repair Conversion Rate | Net Gain (+Fix / -Reg) | Rollbacks |",
+                "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for s in summaries:
+            vm = s.get("verifier_metrics")
+            if not vm:
+                continue
+            edr = f"{vm['error_detection_rate_pct']:.1f}% ({vm['tp']}/{vm['tp'] + vm['fn']})" if vm["error_detection_rate_pct"] is not None else "N/A"
+            frr = f"{vm['false_rejection_rate_pct']:.1f}% ({vm['fp']}/{vm['fp'] + vm['tn']})" if vm["false_rejection_rate_pct"] is not None else "N/A"
+            rcr = f"{vm['repair_conversion_rate_pct']:.1f}% ({vm['converted']}/{vm['tp']})" if vm["repair_conversion_rate_pct"] is not None else "N/A"
+            ng = f"{vm['net_gain']:+d} (+{vm['newly_resolved']} / -{vm['regressed']})" if vm["net_gain"] is not None else "N/A"
+            lines.append(
+                f"| `{s['variant']}` | {vm['invoked']} | {vm['pass_count']} / {vm['fail_count']} / {vm['uncertain_count']} | "
+                f"{edr} | {frr} | {rcr} | {ng} | {vm['rolled_back']} |"
+            )
 
     lines.extend(["", "## 3. 工具调用分布（验证消融开关隔离）", ""])
     for s in summaries:
@@ -375,6 +527,8 @@ def render_markdown(summaries: list[dict[str, Any]], *, title: str) -> str:
 def discover_variants(run_dir: Path) -> list[str]:
     names: list[str] = []
     for p in sorted(run_dir.glob("*.predictions.jsonl")):
+        if p.name.endswith(".pre_verifier.predictions.jsonl"):
+            continue
         names.append(p.name[: -len(".predictions.jsonl")])
     return names
 

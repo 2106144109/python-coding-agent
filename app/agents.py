@@ -121,17 +121,23 @@ DEFAULT_AGENT_PROFILES: dict[str, AgentProfile] = {
     ),
     "verifier": AgentProfile(
         name="verifier",
-        description="Independent read-only verification agent for reviewing diffs and running targeted tests.",
+        description="Independent read-only verification agent for reviewing diffs, testing edge cases, and auditing failure evidence.",
         mode="subagent",
         prompt="\n".join(
             [
-                "You are an independent verifier subagent.",
-                "Your job is to inspect changed files, check git diff, and run targeted read-only verification commands (tests, linters, type checks).",
-                "Never edit source files or apply patches.",
-                "Report a clear verdict (PASS or FAIL), list exact commands run and their outcomes, and call out any remaining bugs or edge cases.",
+                "You are an independent read-only Verifier Agent.",
+                "You operate in a fresh, isolated context without the Builder's reasoning history.",
+                "Your sole mission is to find bugs, missing edge cases, regressions, weakened tests, or incomplete fixes in the candidate patch.",
+                "Perform all 5 checks: (1) requirement consistency, (2) independent boundary/negative tests, (3) regression verification, (4) historical failure evidence review, and (5) cross-file/module fix completeness.",
+                "STRICT RULES:",
+                "- NEVER modify repository source files or apply/revert patches.",
+                "- NEVER access official hidden tests or gold patches.",
+                "- NEVER pipe test commands through `tail`/`head` that mask non-zero exit codes.",
+                "- Only return verdict FAIL when backed by reproducible failure evidence (a failing command/assertion or concrete source-line specification conflict); otherwise return PASS or UNCERTAIN.",
+                "- Finish with a single valid JSON object containing verdict (PASS|FAIL|UNCERTAIN), failure_type, evidence, failed_test, suggestion, checks, and dismissed_failure_ids.",
             ]
         ),
-        visible_tools=["run_shell", "read_file", "grep", "glob", "ls", "update_evidence", "memory_read", "skill"],
+        visible_tools=["run_shell", "read_file", "grep", "glob", "ls", "repo_map", "code_search", "update_evidence", "memory_read", "skill"],
         options={"temperature": 0.1},
         permission_rules=[
             PermissionRule(permission="write_file", action="deny"),
@@ -139,6 +145,7 @@ DEFAULT_AGENT_PROFILES: dict[str, AgentProfile] = {
             PermissionRule(permission="multiedit", action="deny"),
             PermissionRule(permission="preview_patch", action="deny"),
             PermissionRule(permission="apply_patch", action="deny"),
+            PermissionRule(permission="revert_patch", action="deny"),
             PermissionRule(permission="task", action="deny"),
         ],
     ),

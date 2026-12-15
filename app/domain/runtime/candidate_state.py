@@ -560,6 +560,41 @@ class CandidatePatchTracker:
             )
         return self.rollback_to_version(target.version, step=step, token_budget=token_budget)
 
+    def restore_workspace_integrity(self, version: int) -> bool:
+        """Verify workspace files match `version` byte-for-byte; silently restore if tampered.
+
+        Used as a read-only integrity guard around independent Verifier runs so a Verifier
+        shell command can never mutate the candidate patch without recording a spurious edit.
+        Returns True if any file differed and was restored, False if already intact.
+        """
+        with self._lock:
+            snapshot = self._version_snapshots.get(version)
+            if snapshot is None:
+                return False
+            tampered = False
+            all_rels = sorted(set(self._baseline_files) | set(snapshot))
+            for rel in all_rels:
+                abs_path = (self.workspace / rel).resolve()
+                desired = snapshot.get(rel)
+                if desired is None:
+                    if rel in self._baseline_files and self._baseline_files[rel] is not None and rel not in snapshot:
+                        expected = self._baseline_files[rel]
+                        current = abs_path.read_bytes() if abs_path.is_file() else None
+                        if current != expected:
+                            abs_path.parent.mkdir(parents=True, exist_ok=True)
+                            abs_path.write_bytes(expected or b"")
+                            tampered = True
+                    elif abs_path.exists():
+                        abs_path.unlink()
+                        tampered = True
+                else:
+                    current = abs_path.read_bytes() if abs_path.is_file() else None
+                    if current != desired:
+                        abs_path.parent.mkdir(parents=True, exist_ok=True)
+                        abs_path.write_bytes(desired)
+                        tampered = True
+            return tampered
+
     def summary(self) -> dict[str, Any]:
         with self._lock:
             latest = self.versions[-1] if self.versions else None

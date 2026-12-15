@@ -15,8 +15,19 @@ from app.domain.runtime.candidate_state import (
     MUTATING_TOOLS,
     VERIFICATION_TOOLS,
     CandidatePatchTracker,
+    CandidatePatchVersion,
 )
 from app.domain.runtime.events import get_runtime_event_broker
+from app.domain.runtime.verifier import (
+    IndependentVerifier,
+    VerifierRunSummary,
+    VerifierTriggerEvaluator,
+    VerifierVerdict,
+    build_repair_feedback_prompt,
+    build_self_reflect_prompt,
+    evaluate_repair_improvement,
+    parse_verifier_verdict,
+)
 from app.domain.runtime.hooks import (
     DoomLoopDetector,
     HookRunner,
@@ -72,6 +83,7 @@ class SessionProcessor:
         max_parallel_tools: int = 4,
         token_budget: TokenBudget | None = None,
         candidate_tracker: CandidatePatchTracker | None = None,
+        budget_role_override: str | None = None,
     ) -> None:
         self.config = config
         self.llm = llm
@@ -96,6 +108,8 @@ class SessionProcessor:
         )
         self.candidate_tracker = candidate_tracker
         self.last_candidate_tracker: CandidatePatchTracker | None = candidate_tracker
+        self.last_verifier_summary: VerifierRunSummary | None = None
+        self._budget_role_override = budget_role_override
         self._evidence_lock = threading.Lock()
         self._history_lock = threading.Lock()
 
@@ -135,13 +149,25 @@ class SessionProcessor:
             self.events.publish("session.message.user", session_id=session_id, text=request)
 
             active_tracker = self.candidate_tracker
-            if active_tracker is None and self.config.enable_candidate_patch_tracking:
+            if active_tracker is None and (
+                self.config.enable_candidate_patch_tracking or self.config.verifier_mode != "off"
+            ):
                 active_tracker = CandidatePatchTracker(
                     workspace=self.config.resolved_workspace,
                     session_root=self.config.resolved_session_dir,
                     session_id=session_id,
                 )
             self.last_candidate_tracker = active_tracker
+            trigger_eval = VerifierTriggerEvaluator(self.config)
+            verifier_invocations = 0
+            repairs_used = 0
+            last_call_tokens = 0
+            verifier_summary = (
+                VerifierRunSummary(verifier_mode=self.config.verifier_mode)
+                if self.config.verifier_mode != "off"
+                else None
+            )
+            self.last_verifier_summary = verifier_summary
 
             max_steps = self.agent_profile.max_steps or self.config.max_turns
             for step in range(max_steps):
@@ -245,6 +271,7 @@ class SessionProcessor:
                 mode = str(reply.get("mode", "final"))
                 message = str(reply.get("message", "")).strip()
                 usage = self._reply_usage(reply)
+                last_call_tokens = int(usage.get("total_tokens", 0) or 0) if isinstance(usage, dict) else 0
                 self._record_budget_usage(reservation, usage, role=self._budget_role(), count_step=True)
 
                 if mode == "final" and self.config.enable_evidence_gating and record.info.evidence.requires_validation():
@@ -313,6 +340,27 @@ class SessionProcessor:
                     self.sessions.append_message(session_id, assistant)
                     self.summary.summarize(session_id)
                     self.events.publish("session.message.assistant", session_id=session_id, text=message)
+                    normal_trigger = trigger_eval.evaluate_normal_submit(
+                        tracker=active_tracker,
+                        invocations_used=verifier_invocations,
+                    )
+                    if normal_trigger is not None and active_tracker is not None and verifier_summary is not None:
+                        verifier_invocations += 1
+                        handled_output, handled_status = self._execute_verifier_and_repair_cycle(
+                            session_id=session_id,
+                            original_request=request,
+                            builder_message=message,
+                            tracker=active_tracker,
+                            trigger_reason=normal_trigger,
+                            step=step + 1,
+                            step_ctx=step_ctx,
+                            active_mode=active_mode,
+                            verifier_summary=verifier_summary,
+                            repairs_used=repairs_used,
+                        )
+                        if verifier_summary.repair_attempted:
+                            repairs_used += 1
+                        return self._finish_run(session_id, handled_output, status=handled_status)
                     output = message or "No final response produced."
                     return self._finish_run(session_id, output, status="completed")
 
@@ -531,6 +579,33 @@ class SessionProcessor:
                                 output=tool_result.content,
                             )
 
+                    # Mid-run early Verifier triggers (blind edits, stagnation, budget/step reserve)
+                    if verifier_summary is not None:
+                        mid_trigger = trigger_eval.evaluate_mid_run(
+                            tracker=active_tracker,
+                            invocations_used=verifier_invocations,
+                            token_budget=self.token_budget,
+                            last_call_tokens=last_call_tokens,
+                            remaining_steps_eff=rem_steps_eff,
+                        )
+                        if mid_trigger is not None:
+                            verifier_invocations += 1
+                            handled_output, handled_status = self._execute_verifier_and_repair_cycle(
+                                session_id=session_id,
+                                original_request=request,
+                                builder_message=message,
+                                tracker=active_tracker,
+                                trigger_reason=mid_trigger,
+                                step=step + 1,
+                                step_ctx=step_ctx,
+                                active_mode=active_mode,
+                                verifier_summary=verifier_summary,
+                                repairs_used=repairs_used,
+                            )
+                            if verifier_summary.repair_attempted:
+                                repairs_used += 1
+                            return self._finish_run(session_id, handled_output, status=handled_status)
+
                 # Recoverable write/finalization blocks feed guidance back into the next turn
                 for call, tool_result in executed:
                     if not tool_result.ok and not self.config.continue_loop_on_deny and self._is_blocking_result(tool_result):
@@ -730,9 +805,339 @@ class SessionProcessor:
         return "maximum context length" in text or "context length" in text or "prompt is too long" in text
 
     def _budget_role(self) -> str:
+        if self._budget_role_override:
+            return self._budget_role_override
         if self.agent_profile.mode == "subagent":
             return f"subagent:{self.agent_profile.name}"
         return "primary"
+
+    def _run_self_reflection(
+        self,
+        *,
+        session_id: str,
+        candidate: CandidatePatchVersion,
+        tracker: CandidatePatchTracker,
+        trigger_reason: str,
+        step_ctx: StepContext,
+    ) -> VerifierVerdict:
+        unresolved = tracker.unresolved_failures()
+        if self.token_budget is not None and self.token_budget.exhausted:
+            return VerifierVerdict(
+                verdict="UNCERTAIN",
+                failure_type="insufficient_budget",
+                evidence="Skipped self-reflection because cumulative budget is exhausted.",
+                trigger_reason=trigger_reason,
+                candidate_version=candidate.version,
+                candidate_patch_id=candidate.patch_id,
+                verifier_session_id=session_id,
+            )
+
+        record = self.sessions.load_record(session_id)
+        chat_messages = message_to_chat_records(record.messages)
+        reflect_prompt_text = build_self_reflect_prompt(
+            candidate=candidate,
+            unresolved_failures=unresolved,
+            trigger_reason=trigger_reason,
+        )
+        reflect_messages = [*chat_messages, {"role": "user", "content": reflect_prompt_text}]
+        system_parts = [
+            "You are performing a strict self-reflection audit of your candidate patch.",
+            "Do not call tools. Output ONLY a single valid JSON verdict object.",
+        ]
+        reservation: BudgetReservation | None = None
+        if self.token_budget is not None and self.config.enforce_preflight_budget:
+            est_in = estimate_context_tokens(system_parts, reflect_messages)
+            req_out = self.agent_profile.options.get("max_tokens")
+            reservation = self.token_budget.reserve(
+                est_in,
+                requested_max_tokens=int(req_out) if isinstance(req_out, int) else None,
+                min_output_tokens=self.config.min_output_tokens_for_call,
+                role="self_reflect",
+            )
+            if reservation is None:
+                return VerifierVerdict(
+                    verdict="UNCERTAIN",
+                    failure_type="insufficient_budget",
+                    evidence="Skipped self-reflection due to preflight budget guard.",
+                    trigger_reason=trigger_reason,
+                    candidate_version=candidate.version,
+                    candidate_patch_id=candidate.patch_id,
+                    verifier_session_id=session_id,
+                )
+        call_profile = self._apply_output_cap(self.agent_profile, reservation)
+        self.hooks.before_llm(step_ctx, system_parts, reflect_messages, [])
+        try:
+            reply = self.llm.complete(
+                system_parts,
+                reflect_messages,
+                [],
+                call_profile,
+                stream=False,
+                on_text_delta=None,
+                tool_choice="none",
+            )
+        except Exception as exc:
+            if self.token_budget is not None:
+                self.token_budget.release(reservation)
+            return VerifierVerdict(
+                verdict="UNCERTAIN",
+                failure_type="runtime_crash",
+                evidence=f"Self-reflection LLM call failed: {type(exc).__name__}: {exc}",
+                trigger_reason=trigger_reason,
+                candidate_version=candidate.version,
+                candidate_patch_id=candidate.patch_id,
+                verifier_session_id=session_id,
+            )
+        self.hooks.after_llm(step_ctx, reply)
+        reflect_usage = self._reply_usage(reply)
+        self._record_budget_usage(reservation, reflect_usage, role="self_reflect", count_step=True)
+        raw_text = str(reply.get("message", "")).strip()
+        return parse_verifier_verdict(
+            raw_text,
+            trigger_reason=trigger_reason,
+            candidate=candidate,
+            verifier_session_id=session_id,
+            has_unresolved_historical_failures=bool(unresolved),
+        )
+
+    def _execute_verifier_and_repair_cycle(
+        self,
+        *,
+        session_id: str,
+        original_request: str,
+        builder_message: str,
+        tracker: CandidatePatchTracker,
+        trigger_reason: str,
+        step: int,
+        step_ctx: StepContext,
+        active_mode: Literal["build", "plan"],
+        verifier_summary: VerifierRunSummary,
+        repairs_used: int,
+    ) -> tuple[str, str]:
+        pre_candidate = tracker.latest_version
+        if pre_candidate is None:
+            return builder_message or "No candidate patch produced.", "completed"
+
+        verifier_summary.invoked = True
+        verifier_summary.trigger_reason = trigger_reason
+        verifier_summary.pre_verifier_version = pre_candidate.version
+        verifier_summary.pre_verifier_patch_id = pre_candidate.patch_id
+        verifier_summary.pre_verifier_diff = pre_candidate.diff_text
+        verifier_summary.final_version = pre_candidate.version
+        verifier_summary.final_patch_id = pre_candidate.patch_id
+
+        self.events.publish(
+            "session.verifier.started",
+            session_id=session_id,
+            trigger_reason=trigger_reason,
+            candidate_version=pre_candidate.version,
+            patch_id=pre_candidate.patch_id,
+            verifier_mode=self.config.verifier_mode,
+        )
+
+        if self.config.verifier_mode == "self_reflect":
+            verdict = self._run_self_reflection(
+                session_id=session_id,
+                candidate=pre_candidate,
+                tracker=tracker,
+                trigger_reason=trigger_reason,
+                step_ctx=step_ctx,
+            )
+        else:
+            verifier = IndependentVerifier(
+                self.config,
+                self.llm,
+                self.sessions,
+                token_budget=self.token_budget,
+                confirm_policy=self.tools.confirm_policy,
+            )
+            verdict = verifier.verify(
+                parent_session_id=session_id,
+                original_request=original_request,
+                candidate=pre_candidate,
+                tracker=tracker,
+                trigger_reason=trigger_reason,
+            )
+
+        for item in verdict.dismissed_failure_ids:
+            ev_id = str(item.get("evidence_id", "")).strip()
+            reason = str(item.get("reason", "")).strip() or "Dismissed by Verifier."
+            if ev_id:
+                tracker.dismiss_failure_evidence(ev_id, verifier_note=reason)
+
+        tracker.record_verifier_outcome(
+            pre_candidate.version,
+            trigger_reason=trigger_reason,
+            verdict=verdict.verdict,
+            report=verdict.to_dict(),
+        )
+        verifier_summary.verdict = verdict.verdict
+        verifier_summary.failure_type = verdict.failure_type
+        verifier_summary.evidence = verdict.evidence
+        verifier_summary.failed_test = verdict.failed_test
+        verifier_summary.suggestion = verdict.suggestion
+        verifier_summary.checks = dict(verdict.checks)
+        verifier_summary.dismissed_failure_ids = list(verdict.dismissed_failure_ids)
+        verifier_summary.verifier_session_id = verdict.verifier_session_id
+        verifier_summary.workspace_tamper_reverted = verdict.workspace_tamper_reverted
+
+        self.events.publish(
+            "session.verifier.completed",
+            session_id=session_id,
+            trigger_reason=trigger_reason,
+            verdict=verdict.verdict,
+            failure_type=verdict.failure_type,
+            candidate_version=pre_candidate.version,
+        )
+
+        if verdict.verdict == "PASS":
+            verifier_summary.risk_recorded = False
+            return (
+                builder_message
+                or f"Candidate patch v{pre_candidate.version} ({pre_candidate.patch_id}) passed independent verification.",
+                "completed",
+            )
+
+        if verdict.verdict == "UNCERTAIN":
+            verifier_summary.risk_recorded = True
+            return (
+                builder_message
+                or f"Retained candidate patch v{pre_candidate.version} ({pre_candidate.patch_id}); verification returned UNCERTAIN ({verdict.failure_type}).",
+                "completed",
+            )
+
+        # verdict == "FAIL"
+        if self.config.verifier_mode == "independent_judge_only" or repairs_used >= self.config.verifier_max_repairs:
+            verifier_summary.risk_recorded = True
+            verifier_summary.repair_outcome = "judge_only_retained"
+            return (
+                builder_message
+                or f"Retained candidate patch v{pre_candidate.version} ({pre_candidate.patch_id}); Verifier reported FAIL ({verdict.failure_type}).",
+                "completed",
+            )
+
+        if self.token_budget is not None and self.token_budget.exhausted:
+            verifier_summary.risk_recorded = True
+            verifier_summary.repair_outcome = "skipped_budget_exhausted"
+            return (
+                builder_message
+                or f"Retained candidate patch v{pre_candidate.version} ({pre_candidate.patch_id}); insufficient budget for targeted repair.",
+                "completed",
+            )
+
+        # 4.4 Feedback Repair Loop (1 targeted repair attempt + deterministic re-verify + safe rollback)
+        pre_unresolved_ids = {ev.evidence_id for ev in tracker.unresolved_failures()}
+        verifier_summary.repair_attempted = True
+        repair_prompt = build_repair_feedback_prompt(
+            verdict=verdict,
+            unresolved_failures=tracker.unresolved_failures(),
+            repair_max_steps=self.config.repair_max_steps,
+        )
+        repair_config = self.config.model_copy(
+            update={
+                "verifier_mode": "off",
+                "max_turns": max(1, self.config.repair_max_steps),
+                "require_post_edit_validation": False,
+                "stream_output": False,
+            }
+        )
+        from app.domain.observability import TraceHook
+
+        repair_hooks = [h for h in self.hooks._hooks if not isinstance(h, TraceHook)]
+        repair_hooks.append(TraceHook(trace_dir=self.config.resolved_session_dir / "traces"))
+        repair_processor = SessionProcessor(
+            repair_config,
+            self.llm,
+            self.tools,
+            self.sessions,
+            self.agent_profile,
+            hooks=repair_hooks,
+            max_parallel_tools=self.max_parallel_tools,
+            token_budget=self.token_budget,
+            candidate_tracker=tracker,
+            budget_role_override="repair",
+        )
+        repair_output = repair_processor.run(
+            request=repair_prompt,
+            session_id=session_id,
+            previous_mode=active_mode,
+            active_mode=active_mode,
+            stream=False,
+            on_text_delta=None,
+        )
+
+        improved, outcome_reason, eval_details = evaluate_repair_improvement(
+            pre_version=pre_candidate,
+            pre_unresolved_ids=pre_unresolved_ids,
+            verdict=verdict,
+            tracker=tracker,
+            tools=self.tools,
+            session_id=session_id,
+            step=step + self.config.repair_max_steps,
+        )
+        verifier_summary.repair_verification = eval_details
+
+        if improved:
+            post_ver = tracker.latest_version
+            verifier_summary.repair_outcome = outcome_reason
+            verifier_summary.rolled_back = False
+            verifier_summary.risk_recorded = False
+            verifier_summary.final_version = post_ver.version if post_ver else pre_candidate.version
+            verifier_summary.final_patch_id = post_ver.patch_id if post_ver else pre_candidate.patch_id
+            self.events.publish(
+                "session.repair.accepted",
+                session_id=session_id,
+                pre_version=pre_candidate.version,
+                final_version=verifier_summary.final_version,
+                final_patch_id=verifier_summary.final_patch_id,
+            )
+            return (
+                repair_output
+                or f"Targeted repair verified and accepted (v{verifier_summary.final_version}, {verifier_summary.final_patch_id}).",
+                "completed",
+            )
+
+        # Repair did not improve verification -> rollback safely if workspace diverged from pre_candidate
+        latest_after_repair = tracker.latest_version
+        if latest_after_repair is not None and (
+            latest_after_repair.version > pre_candidate.version
+            and latest_after_repair.patch_id != pre_candidate.patch_id
+        ):
+            rb = tracker.rollback_to_version(
+                pre_candidate.version,
+                step=step + self.config.repair_max_steps + 1,
+                token_budget=self.token_budget,
+            )
+            verifier_summary.rolled_back = rb.ok
+            verifier_summary.repair_outcome = (
+                f"rolled_back:{outcome_reason}" if rb.ok else f"rollback_failed:{outcome_reason}"
+            )
+            verifier_summary.risk_recorded = True
+            latest_rb = tracker.latest_version
+            verifier_summary.final_version = latest_rb.version if latest_rb else pre_candidate.version
+            verifier_summary.final_patch_id = latest_rb.patch_id if latest_rb else pre_candidate.patch_id
+            self.events.publish(
+                "session.repair.rolled_back",
+                session_id=session_id,
+                target_version=pre_candidate.version,
+                reason=outcome_reason,
+                ok=rb.ok,
+            )
+            return (
+                f"Targeted repair did not improve verification ({outcome_reason}); "
+                f"rolled back to candidate patch v{pre_candidate.version} ({pre_candidate.patch_id}).",
+                "completed",
+            )
+
+        tracker.restore_workspace_integrity(pre_candidate.version)
+        verifier_summary.rolled_back = False
+        verifier_summary.repair_outcome = f"kept_original:{outcome_reason}"
+        verifier_summary.risk_recorded = True
+        return (
+            builder_message
+            or f"Kept original candidate patch v{pre_candidate.version} ({pre_candidate.patch_id}) after repair ({outcome_reason}).",
+            "completed",
+        )
 
     def _resolve_mutated_path(self, tool_name: str, arguments: dict[str, object]) -> str | None:
         if tool_name in {"edit", "multiedit", "write_file"}:
