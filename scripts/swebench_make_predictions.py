@@ -100,7 +100,7 @@ def ensure_docker_image(image_name: str, *, pull_if_missing: bool = True) -> Non
             return
         log(f"[docker] Pulling {image_name}...")
         last_err: Exception | None = None
-        for attempt in range(1, 3):
+        for attempt in range(1, 5):
             try:
                 subprocess.run(
                     ["docker", "pull", image_name],
@@ -112,6 +112,7 @@ def ensure_docker_image(image_name: str, *, pull_if_missing: bool = True) -> Non
             except Exception as exc:
                 last_err = exc
                 log(f"[docker] Pull attempt {attempt} failed for {image_name}: {exc}")
+                time.sleep(min(20, 5 * attempt))
         assert last_err is not None
         raise last_err
 
