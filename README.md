@@ -117,6 +117,17 @@ flowchart TD
 
 - **核心归因**：① **改后验证门控（G）**是确定性最高的核心收益模块（移除后 Pass@1 `-10 pp`、`test_failed` 由 1 暴增至 5、单题解题成本暴涨 `+28.5%`）；② **循环检测与冷却（F）**有效防止失控烧干预算（移除后 Pass@1 `-5 pp`、`token_budget_exhausted` 达全组最高 6 题）；③ 剥离 Prompt 对 `code_search` 的显式引导后，模型实际调用 `code_search` 为 `0` 次，揭示了“仅挂检索工具不够、需结合显式工作流路由”的真实工程结论。
 
+### 固定推理预算下的独立 Verifier、失败证据保留与三态安全回滚（Exp 2 + Phase 6/7）
+
+在实验一基础上补齐 **统一预算池与原子调用前预留**（`TokenBudget` + `BudgetReservation`，覆盖 `primary / subagent:verifier / repair / forced_final` 全角色）、**候选补丁版本快照与失败证据保留（Failure Evidence Preservation）**、**独立只读 Verifier（隔离上下文 + 隔离工作区 + 5 类受控触发）** 与 **三态安全回滚门控**，并在相同 `500K` Token / `40` 步上限下完成对照评测：
+
+- **Exp 2 完整基准（140 次 Run，0 基础设施报错）**：
+  - **Dev-20（`V1～V4 × 20 = 80` 次，[报告](docs/exp2_dev20_report.md)）**：`V1=60.0% (12/20)`、`V2=60.0% (12/20)`、`V3=55.0% (11/20, EDR 100% 3/3, FRR 0% 0/11)`、`V4=60.0% (12/20, 2 次回滚, 0 退化)`。
+  - **Held-out-30 严格未见盲测（`V1/V4 × 30 = 60` 次，[报告](docs/exp2_heldout30_report.md)）**：`V1 = V4 = 46.7% (14/30)`；`V4` 工具错误率由 `15.7%` 降至 **`11.7%`**、`max_turns_exhausted` 由 `3` 降至 **`1`**；独立 Verifier 全 43 次调用 **`EDR = 85.7% (6/7)`**（Held-out-30 为 **`100.0% 3/3`**）、**`FRR = 13.9% (5/36)`**，**全量 140 次运行实现严格 `0` 退化**，预算峰值超额由 `+25,635`（`+5.1%`）压降至 `+2,083`（`+0.4%`，**>12× 收敛**）。
+  - **第三阶段离线失败归因**（[报告](docs/exp3_failure_analysis.md)）：定位 `sphinx-10466` 弱化自测现象并驱动设计“失败证据保留”机制。
+- **Phase 6 三态安全回滚优化**（[报告](docs/exp6_rollback_improvement.md)）：针对 Held-out-30 上 `RCR = 0% (0/3)` 暴露的回滚误判，落地四分类（`core_defect_repro` / `regression_suite` / `exploratory_probe` / `env_or_invalid_command`）、三态决策（`ACCEPT` / `REJECT` / `UNCERTAIN`）、引号感知输出管道剥离（修复 `| grep` 反转与 `expected failures=1` 子串误判）、`changed_files` traceback/模块硬护栏、`extract_failure_summary` 关键行保留以及 Verifier `observed_passing_suites` 交接；完成 9 例历史修复离线回放及 `django-12193` `v2` 官方隐藏测试独立核验。
+- **Phase 7 提示词加固与 6 题受控复测**（[报告](docs/exp7_phase7_verify6_report.md)）：在 Verifier 提示词中增加 `Spec-Change vs. Regression` 与 `Root-Cause vs. Caller Workaround` 规则，并将 `observed_passing_suites` 提前注入修复提示词；在 Held-out-30 此前触发 `FAIL`/修复的 6 题上实测取得 **`4/6 (66.7%)`** Pass@1（较 Phase 5 同 6 题 `3/6` 提升，**`0` 退化**，2 例 `FAIL` 均经三态门控 `UNCERTAIN` 安全保留原通过补丁，花费 \$0.4829；本轮 `0/0 TP` 尚未形成正向 RCR 样本）。
+
 ---
 
 ## 快速开始
@@ -137,7 +148,7 @@ coding-agent serve --host 127.0.0.1 --port 8000
 ## 验证与评测
 
 ```powershell
-# 全量单元测试（123 单测）
+# 全量单元测试（147 单测）
 python -m unittest discover -s tests -v
 
 # Provider-free E2E 回归

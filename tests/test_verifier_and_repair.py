@@ -13,8 +13,15 @@ from app.domain.runtime import (
     CandidatePatchTracker,
     TokenBudget,
     VerifierTriggerEvaluator,
+    VerifierVerdict,
+    classify_env_or_invalid_failure,
+    evaluate_repair_improvement,
+    is_grep_piped_command,
     parse_verifier_verdict,
+    strip_trailing_output_pipe,
 )
+from app.domain.runtime.candidate_state import detect_verification_passed
+from app.domain.tool import ToolRegistry
 from eval.swebench_report import build_variant_summary, discover_variants, render_markdown
 
 
@@ -677,6 +684,418 @@ class VerifierAndRepairTests(unittest.TestCase):
 
         self.assertFalse(_looks_like_runnable_command('python -c "... class Abs: ... assert True"'))
         self.assertTrue(_looks_like_runnable_command('python -c "import calc; assert calc.add(1, 2) == 3"'))
+
+    def test_pipe_stripping_and_failure_marker_detection(self) -> None:
+        # Output pipes stripped cleanly, including quoted pipe inside grep regex
+        base, filt = strip_trailing_output_pipe('./tests/runtests.py --parallel 1 migrations.test_writer 2>&1 | grep -E "^(FAIL|ERROR):"')
+        self.assertEqual(base, "./tests/runtests.py --parallel 1 migrations.test_writer")
+        self.assertEqual(filt, "grep")
+        self.assertTrue(is_grep_piped_command('./tests/runtests.py foo | grep -E "^(FAIL|ERROR):"'))
+
+        base2, filt2 = strip_trailing_output_pipe("pytest tests/test_a.py 2>&1 | tail -n 20")
+        self.assertEqual(base2, "pytest tests/test_a.py")
+        self.assertEqual(filt2, "tail")
+        self.assertFalse(is_grep_piped_command("pytest tests/test_a.py 2>&1 | tail -n 20"))
+
+        # Chained trailing output pipes stripped cleanly
+        base3, filt3 = strip_trailing_output_pipe('./tests/runtests.py foo 2>&1 | grep -E "^(FAIL|ERROR):" | head -n 30')
+        self.assertEqual(base3, "./tests/runtests.py foo")
+        self.assertEqual(filt3, "grep|head")
+
+        # Quoted '|' inside python -c, '||', and chained '&' after pipe are preserved
+        self.assertEqual(strip_trailing_output_pipe('python -c "x = 1 | 2; assert x == 3"'), ('python -c "x = 1 | 2; assert x == 3"', None))
+        self.assertEqual(strip_trailing_output_pipe("pytest a.py || echo failed"), ("pytest a.py || echo failed", None))
+        self.assertEqual(strip_trailing_output_pipe("pytest a.py | head -20 && echo done"), ("pytest a.py | head -20 && echo done", None))
+        self.assertEqual(strip_trailing_output_pipe('cmd | python -c "import sys; print(1)"'), ('cmd | python -c "import sys; print(1)"', None))
+
+        # django-12325: expected failures=1 with OK must PASS
+        self.assertTrue(
+            detect_verification_passed(
+                tool_ok=True,
+                returncode=0,
+                output="Ran 296 tests in 0.565s\n\nOK (skipped=4, expected failures=1)\n",
+            )
+        )
+        # Real failure counts must still FAIL
+        self.assertFalse(
+            detect_verification_passed(
+                tool_ok=True,
+                returncode=0,
+                output="Ran 10 tests in 0.1s\n\nFAILED (failures=1)\n",
+            )
+        )
+        self.assertFalse(
+            detect_verification_passed(
+                tool_ok=True,
+                returncode=0,
+                output="Ran 10 tests in 0.1s\nerrors=1\n",
+            )
+        )
+        # django-11815 v1 step 9: grep returned rc=0 because it matched FAIL: lines!
+        self.assertFalse(
+            detect_verification_passed(
+                tool_ok=True,
+                returncode=0,
+                output="FAIL: test_serialize_class_based_validators (migrations.test_writer.WriterTests)\nFAIL: test_serialize_enums\n",
+            )
+        )
+
+        # extract_failure_summary must preserve File "...", ImproperlyConfigured, and OK (expected failures=1)
+        from app.domain.runtime.candidate_state import extract_failure_summary
+        from app.domain.runtime.verifier import _extract_observed_passing_suites
+        from app.domain.session import SessionStore
+        from app.message_v2 import AssistantMessage, ToolPart, ToolStateCompleted
+
+        tb = (
+            "Traceback (most recent call last):\n"
+            '  File "/testbed/django/forms/widgets.py", line 10, in <module>\n'
+            "    x = 1\n"
+            "django.core.exceptions.ImproperlyConfigured: Requested setting USE_I18N, but settings are not configured.\n"
+        )
+        summary = extract_failure_summary(tb)
+        self.assertIn('File "/testbed/django/forms/widgets.py"', summary)
+        self.assertIn("ImproperlyConfigured", summary)
+
+        # _extract_observed_passing_suites ignores PIPESTATUS/echo masking and grep pipes
+        s_store = SessionStore(self.tempdir / ".obs_sess", self.tempdir)
+        rec = s_store.load_record("v-obs")
+        rec.messages.append(
+            AssistantMessage(
+                parent_id="root",
+                agent_name="verifier",
+                model_name="mock",
+                parts=[
+                    ToolPart(
+                        call_id="c1",
+                        tool="bash",
+                        state=ToolStateCompleted(
+                            input={"command": './tests/runtests.py foo 2>&1 | tail -5; echo "RC=${PIPESTATUS[0]}"'},
+                            output="OK",
+                            title="bash",
+                            metadata={"returncode": 0},
+                        ),
+                    ),
+                    ToolPart(
+                        call_id="c2",
+                        tool="bash",
+                        state=ToolStateCompleted(
+                            input={"command": './tests/runtests.py bar 2>&1 | grep -E "^(FAIL|ERROR):"'},
+                            output="",
+                            title="bash",
+                            metadata={"returncode": 0},
+                        ),
+                    ),
+                    ToolPart(
+                        call_id="c3",
+                        tool="bash",
+                        state=ToolStateCompleted(
+                            input={"command": "./tests/runtests.py --parallel 1 model_inheritance 2>&1 | tail -5"},
+                            output="Ran 10 tests\n\nOK\n",
+                            title="bash",
+                            metadata={"returncode": 0},
+                        ),
+                    ),
+                ],
+            )
+        )
+        s_store.save_record("v-obs", rec)
+        obs = _extract_observed_passing_suites(s_store, "v-obs", limit=3)
+        self.assertEqual(obs, ["./tests/runtests.py --parallel 1 model_inheritance"])
+
+    def test_verifier_and_repair_prompts_include_spec_change_root_cause_and_regression_suites(self) -> None:
+        from app.domain.runtime.verifier import build_repair_feedback_prompt, build_verifier_prompt
+
+        tracker = CandidatePatchTracker(self.tempdir, self.tempdir / ".sessions", "prompt-hardening")
+        tracker.capture_baseline_before_edit("calc.py")
+        (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        v1 = tracker.record_candidate_version(step=1, tool_name="edit", touched_paths=["calc.py"])
+
+        v_prompt = build_verifier_prompt(
+            original_request="Change add() behavior to return sum.",
+            candidate=v1,
+            unresolved_failures=[],
+            trigger_reason="normal_submit",
+        )
+        self.assertIn("Spec-Change vs. Regression", v_prompt)
+        self.assertIn("intentionally superseded by the new specification", v_prompt)
+        self.assertIn("Root-Cause vs. Caller Workaround", v_prompt)
+        self.assertIn("underlying callee/core class", v_prompt)
+        self.assertIn("must remain preserved under the new specification", v_prompt)
+
+        verdict_with_suites = VerifierVerdict(
+            verdict="FAIL",
+            failure_type="incomplete_fix",
+            evidence="Bug still reproduces.",
+            failed_test='python -c "assert False"',
+            suggestion="Fix root cause.",
+            observed_passing_suites=[
+                "./tests/runtests.py --parallel 1 model_inheritance model_inheritance_regress",
+            ],
+            candidate_version=v1.version,
+            candidate_patch_id=v1.patch_id,
+        )
+        rep_with = build_repair_feedback_prompt(
+            verdict=verdict_with_suites,
+            unresolved_failures=[],
+            repair_max_steps=6,
+        )
+        self.assertIn("## Previously Passing Regression Suites (MUST re-run after your fix)", rep_with)
+        self.assertIn("./tests/runtests.py --parallel 1 model_inheritance model_inheritance_regress", rep_with)
+
+        verdict_no_suites = VerifierVerdict(
+            verdict="FAIL",
+            failure_type="incomplete_fix",
+            evidence="Bug still reproduces.",
+            failed_test='python -c "assert False"',
+            suggestion="Fix root cause.",
+            observed_passing_suites=[],
+            candidate_version=v1.version,
+            candidate_patch_id=v1.patch_id,
+        )
+        rep_without = build_repair_feedback_prompt(
+            verdict=verdict_no_suites,
+            unresolved_failures=[],
+            repair_max_steps=6,
+        )
+        self.assertNotIn("## Previously Passing Regression Suites", rep_without)
+
+    def test_classify_env_failure_guards_changed_files(self) -> None:
+        # Unrelated missing test module (django-12193 pattern) -> env_or_invalid_command
+        is_env, reason = classify_env_or_invalid_failure(
+            command="./tests/runtests.py --parallel 1 postgres_tests.test_forms",
+            output=(
+                "ERROR: test_forms (unittest.loader._FailedTest)\n"
+                "ImportError: Failed to import test module: test_forms\n"
+                "ModuleNotFoundError: No module named 'postgres_tests.test_forms'\n"
+            ),
+            returncode=1,
+            kind="test_suite",
+            changed_files=["django/forms/widgets.py"],
+            is_core_repro=False,
+        )
+        self.assertTrue(is_env)
+        self.assertEqual(reason, "invalid_test_target:postgres_tests.test_forms")
+
+        # Hard guard: ModuleNotFoundError touching changed_files must NEVER be ignored
+        is_env_bad, _ = classify_env_or_invalid_failure(
+            command="pytest",
+            output="ModuleNotFoundError: No module named 'django.forms.widgets'\n",
+            returncode=1,
+            kind="test_suite",
+            changed_files=["django/forms/widgets.py"],
+            is_core_repro=False,
+        )
+        self.assertFalse(is_env_bad)
+
+        # Hard guard: Traceback frame inside changed_files must NEVER be ignored even with missing dep text
+        is_env_tb, _ = classify_env_or_invalid_failure(
+            command='python -c "import widgets"',
+            output=(
+                "Traceback (most recent call last):\n"
+                '  File "/testbed/django/forms/widgets.py", line 42, in <module>\n'
+                "    import nonexistent_dep\n"
+                "ModuleNotFoundError: No module named 'nonexistent_dep'\n"
+            ),
+            returncode=1,
+            kind="script_probe",
+            changed_files=["django/forms/widgets.py"],
+            is_core_repro=False,
+        )
+        self.assertFalse(is_env_tb)
+
+    def test_three_state_rollback_gate_edge_cases_and_structured_log(self) -> None:
+        cfg = AgentConfig(
+            OPENAI_API_KEY="test-key",
+            WORKSPACE_DIR=self.tempdir,
+            ENABLE_EVIDENCE_GATING=False,
+        )
+        tools = ToolRegistry(cfg, confirm_policy="never", session_mode="build")
+        try:
+            # 1. ACCEPT when core repro passes + unrelated _FailedTest occurred (django-12193 pattern)
+            tracker = CandidatePatchTracker(self.tempdir, self.tempdir / ".sessions", "gate-12193")
+            tracker.capture_baseline_before_edit("calc.py")
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a * b\n", encoding="utf-8")
+            v1 = tracker.record_candidate_version(step=1, tool_name="edit", touched_paths=["calc.py"])
+            _, fe1 = tracker.record_verification_execution(
+                step=2, tool="bash", command='python -c "import calc; assert calc.add(2, 3) == 5"', tool_ok=False, returncode=1, output="AssertionError"
+            )
+            assert fe1 is not None
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            tracker.record_candidate_version(step=3, tool_name="edit", touched_paths=["calc.py"])
+            tracker.record_verification_execution(
+                step=4,
+                tool="bash",
+                command="python -m unittest nonexistent_pkg.test_missing 2>&1 | tail -20",
+                tool_ok=False,
+                returncode=1,
+                output=(
+                    "ERROR: test_missing (unittest.loader._FailedTest)\n"
+                    "ModuleNotFoundError: No module named 'nonexistent_pkg.test_missing'\n"
+                ),
+            )
+            verdict = VerifierVerdict(
+                verdict="FAIL",
+                failure_type="spec_mismatch",
+                evidence="add(2,3)==6",
+                failed_test='python -c "import calc; assert calc.add(2, 3) == 5"',
+                candidate_version=v1.version,
+                candidate_patch_id=v1.patch_id,
+            )
+            decision, reason, details = evaluate_repair_improvement(
+                pre_version=v1,
+                pre_unresolved_ids={fe1.evidence_id},
+                verdict=verdict,
+                tracker=tracker,
+                tools=tools,
+                session_id="gate-12193",
+                step=10,
+            )
+            self.assertEqual(decision, "ACCEPT")
+            self.assertEqual(reason, "verification_improved")
+            self.assertEqual(details["decision"], "ACCEPT")
+            self.assertEqual(details["pre_version"], 1)
+            self.assertEqual(details["post_version"], 2)
+            self.assertIn("classified_results", details)
+            self.assertIn("key_evidence", details)
+            self.assertTrue(any(r["category"] == "env_or_invalid_command" for r in details["classified_results"]))
+
+            # 2. REJECT when Verifier's observed_passing_suites fails on repair (django-12273 pattern)
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            (self.tempdir / "extra_reg.py").write_text("import calc\nassert calc.add(2, 3) == 5\n", encoding="utf-8")
+            verdict_with_suite = VerifierVerdict(
+                verdict="FAIL",
+                failure_type="regression",
+                evidence="add failed",
+                failed_test='python -c "import calc; assert calc.add(2, 3) == 5"',
+                observed_passing_suites=['python -c "import calc; assert calc.add(10, 0) == 999  # pytest-like"'],
+                candidate_version=v1.version,
+                candidate_patch_id=v1.patch_id,
+            )
+            # Re-open fresh tracker with v2 passing core repro, failing Verifier's observed passing suite
+            tracker2 = CandidatePatchTracker(self.tempdir, self.tempdir / ".sessions", "gate-12273")
+            tracker2.capture_baseline_before_edit("calc.py")
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a * b\n", encoding="utf-8")
+            v1_2 = tracker2.record_candidate_version(step=1, tool_name="edit", touched_paths=["calc.py"])
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            tracker2.record_candidate_version(step=2, tool_name="edit", touched_paths=["calc.py"])
+            dec2, reason2, det2 = evaluate_repair_improvement(
+                pre_version=v1_2,
+                pre_unresolved_ids=set(),
+                verdict=verdict_with_suite,
+                tracker=tracker2,
+                tools=tools,
+                session_id="gate-12273",
+                step=10,
+            )
+            self.assertEqual(dec2, "REJECT")
+            self.assertEqual(reason2, "regression_suite_failed")
+            self.assertTrue(any(r["label"] == "regression_suite:verifier" and not r["passed"] for r in det2["classified_results"]))
+
+            # 3. ACCEPT after stripping `| grep -E "^(FAIL|ERROR):"` on a passing test command (django-11815 pipe fix)
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            tracker3 = CandidatePatchTracker(self.tempdir, self.tempdir / ".sessions", "gate-11815-pipe")
+            tracker3.capture_baseline_before_edit("calc.py")
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a * b\n", encoding="utf-8")
+            v1_3 = tracker3.record_candidate_version(step=1, tool_name="edit", touched_paths=["calc.py"])
+            _, fe_grep = tracker3.record_verification_execution(
+                step=2,
+                tool="bash",
+                command='python -c "import calc; assert calc.add(2, 3) == 5" 2>&1 | grep -E "^(FAIL|ERROR):"',
+                tool_ok=False,
+                returncode=1,
+                output="",
+            )
+            assert fe_grep is not None
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            tracker3.record_candidate_version(step=3, tool_name="edit", touched_paths=["calc.py"])
+            # Also record a grep-piped rc=1 "failure" on v2 (must be superseded by stripped raw runner!)
+            tracker3.record_verification_execution(
+                step=4,
+                tool="bash",
+                command='python -c "import calc; assert calc.add(2, 3) == 5" 2>&1 | grep -E "^(FAIL|ERROR):"',
+                tool_ok=False,
+                returncode=1,
+                output="",
+            )
+            verdict3 = VerifierVerdict(
+                verdict="FAIL",
+                failure_type="spec_mismatch",
+                evidence="add failed",
+                failed_test='python -c "import calc; assert calc.add(2, 3) == 5" 2>&1 | grep -E "^(FAIL|ERROR):"',
+                candidate_version=v1_3.version,
+                candidate_patch_id=v1_3.patch_id,
+            )
+            dec3, reason3, det3 = evaluate_repair_improvement(
+                pre_version=v1_3,
+                pre_unresolved_ids={fe_grep.evidence_id},
+                verdict=verdict3,
+                tracker=tracker3,
+                tools=tools,
+                session_id="gate-11815-pipe",
+                step=10,
+            )
+            self.assertEqual(dec3, "ACCEPT")
+            self.assertEqual(reason3, "verification_improved")
+            self.assertEqual(fe_grep.status, "reverified_passed")
+            self.assertTrue(any(r["stripped_pipe"] == "grep" and r["passed"] for r in det3["classified_results"]))
+
+            # 4. UNCERTAIN when core repro hits syntax error or zero positive checks exist
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            tracker4 = CandidatePatchTracker(self.tempdir, self.tempdir / ".sessions", "gate-uncertain")
+            tracker4.capture_baseline_before_edit("calc.py")
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a * b\n", encoding="utf-8")
+            v1_4 = tracker4.record_candidate_version(step=1, tool_name="edit", touched_paths=["calc.py"])
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            tracker4.record_candidate_version(step=2, tool_name="edit", touched_paths=["calc.py"])
+            verdict_syntax = VerifierVerdict(
+                verdict="FAIL",
+                failure_type="runtime_crash",
+                evidence="SyntaxError",
+                failed_test='python -c "def broken(:"',
+                candidate_version=v1_4.version,
+                candidate_patch_id=v1_4.patch_id,
+            )
+            dec4, reason4, _ = evaluate_repair_improvement(
+                pre_version=v1_4,
+                pre_unresolved_ids=set(),
+                verdict=verdict_syntax,
+                tracker=tracker4,
+                tools=tools,
+                session_id="gate-uncertain",
+                step=10,
+            )
+            self.assertEqual(dec4, "UNCERTAIN")
+            self.assertEqual(reason4, "core_defect_repro_env_or_invalid")
+
+            # Zero runnable checks and zero tests run on repair -> UNCERTAIN
+            verdict_empty = VerifierVerdict(
+                verdict="FAIL",
+                failure_type="spec_mismatch",
+                evidence="manual review",
+                failed_test="",
+                candidate_version=v1_4.version,
+                candidate_patch_id=v1_4.patch_id,
+            )
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            tracker5 = CandidatePatchTracker(self.tempdir, self.tempdir / ".sessions", "gate-zero")
+            tracker5.capture_baseline_before_edit("calc.py")
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a * b\n", encoding="utf-8")
+            v1_5 = tracker5.record_candidate_version(step=1, tool_name="edit", touched_paths=["calc.py"])
+            (self.tempdir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            tracker5.record_candidate_version(step=2, tool_name="edit", touched_paths=["calc.py"])
+            dec5, reason5, _ = evaluate_repair_improvement(
+                pre_version=v1_5,
+                pre_unresolved_ids=set(),
+                verdict=verdict_empty,
+                tracker=tracker5,
+                tools=tools,
+                session_id="gate-zero",
+                step=10,
+            )
+            self.assertEqual(dec5, "UNCERTAIN")
+            self.assertEqual(reason5, "no_passing_verification_on_repair")
+        finally:
+            tools.close()
 
 
 if __name__ == "__main__":

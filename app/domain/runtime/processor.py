@@ -1069,7 +1069,7 @@ class SessionProcessor:
             on_text_delta=None,
         )
 
-        improved, outcome_reason, eval_details = evaluate_repair_improvement(
+        repair_decision, outcome_reason, eval_details = evaluate_repair_improvement(
             pre_version=pre_candidate,
             pre_unresolved_ids=pre_unresolved_ids,
             verdict=verdict,
@@ -1078,9 +1078,10 @@ class SessionProcessor:
             session_id=session_id,
             step=step + self.config.repair_max_steps,
         )
+        verifier_summary.repair_decision = repair_decision
         verifier_summary.repair_verification = eval_details
 
-        if improved:
+        if repair_decision == "ACCEPT":
             post_ver = tracker.latest_version
             verifier_summary.repair_outcome = outcome_reason
             verifier_summary.rolled_back = False
@@ -1093,6 +1094,8 @@ class SessionProcessor:
                 pre_version=pre_candidate.version,
                 final_version=verifier_summary.final_version,
                 final_patch_id=verifier_summary.final_patch_id,
+                decision=repair_decision,
+                reason=outcome_reason,
             )
             return (
                 repair_output
@@ -1100,7 +1103,8 @@ class SessionProcessor:
                 "completed",
             )
 
-        # Repair did not improve verification -> rollback safely if workspace diverged from pre_candidate
+        # Repair returned REJECT or UNCERTAIN -> conservatively retain pre_candidate via rollback
+        is_uncertain = repair_decision == "UNCERTAIN"
         latest_after_repair = tracker.latest_version
         if latest_after_repair is not None and (
             latest_after_repair.version > pre_candidate.version
@@ -1112,9 +1116,11 @@ class SessionProcessor:
                 token_budget=self.token_budget,
             )
             verifier_summary.rolled_back = rb.ok
-            verifier_summary.repair_outcome = (
-                f"rolled_back:{outcome_reason}" if rb.ok else f"rollback_failed:{outcome_reason}"
-            )
+            if rb.ok:
+                prefix = "rolled_back_uncertain" if is_uncertain else "rolled_back"
+            else:
+                prefix = "rollback_failed_uncertain" if is_uncertain else "rollback_failed"
+            verifier_summary.repair_outcome = f"{prefix}:{outcome_reason}"
             verifier_summary.risk_recorded = True
             latest_rb = tracker.latest_version
             verifier_summary.final_version = latest_rb.version if latest_rb else pre_candidate.version
@@ -1123,22 +1129,24 @@ class SessionProcessor:
                 "session.repair.rolled_back",
                 session_id=session_id,
                 target_version=pre_candidate.version,
+                decision=repair_decision,
                 reason=outcome_reason,
                 ok=rb.ok,
             )
             return (
-                f"Targeted repair did not improve verification ({outcome_reason}); "
+                f"Targeted repair did not improve verification ({repair_decision}:{outcome_reason}); "
                 f"rolled back to candidate patch v{pre_candidate.version} ({pre_candidate.patch_id}).",
                 "completed",
             )
 
         tracker.restore_workspace_integrity(pre_candidate.version)
         verifier_summary.rolled_back = False
-        verifier_summary.repair_outcome = f"kept_original:{outcome_reason}"
+        kept_prefix = "kept_original_uncertain" if is_uncertain else "kept_original"
+        verifier_summary.repair_outcome = f"{kept_prefix}:{outcome_reason}"
         verifier_summary.risk_recorded = True
         return (
             builder_message
-            or f"Kept original candidate patch v{pre_candidate.version} ({pre_candidate.patch_id}) after repair ({outcome_reason}).",
+            or f"Kept original candidate patch v{pre_candidate.version} ({pre_candidate.patch_id}) after repair ({repair_decision}:{outcome_reason}).",
             "completed",
         )
 

@@ -16,15 +16,118 @@ MUTATING_TOOLS = frozenset({"edit", "multiedit", "write_file", "apply_patch", "r
 VERIFICATION_TOOLS = frozenset({"bash", "run_shell", "run_unittest"})
 
 _TEST_RUNNER_TOKENS = ("pytest", "runtests.py", "runtests", "unittest", "tox")
-_PIPED_FAILURE_MARKERS = (
-    "failed (",
-    "\nfailed ",
-    "failures=",
-    "errors=",
-    "assertionerror:",
-    "assertionerror\n",
-    "traceback (most recent call last)",
+_OUTPUT_FILTER_COMMANDS = frozenset({"grep", "egrep", "fgrep", "rg", "head", "tail", "sed", "awk", "tee"})
+_GREP_FAMILY_FILTERS = frozenset({"grep", "egrep", "fgrep", "rg"})
+_FAILURE_PATTERNS = (
+    re.compile(r"failed \("),
+    re.compile(r"(?:^|\n)\s*(?:fail|error):\s+\S+"),
+    re.compile(r"(?:^|\n)failed\s+\S+"),
+    re.compile(r"(?<!expected\s)\bfailures=[1-9]\d*"),
+    re.compile(r"\berrors=[1-9]\d*"),
+    re.compile(r"\b[1-9]\d*\s+failed\b"),
+    re.compile(r"assertionerror:"),
+    re.compile(r"assertionerror\n"),
+    re.compile(r"traceback \(most recent call last\)"),
 )
+
+
+def _find_last_top_level_pipe(command: str) -> int:
+    """Return index of the last unquoted single '|' (not '||'), or -1."""
+    in_single = False
+    in_double = False
+    escaped = False
+    last_pipe = -1
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double and ch == "|":
+            if i + 1 < n and command[i + 1] == "|":
+                i += 2
+                continue
+            if i > 0 and command[i - 1] == "|":
+                i += 1
+                continue
+            last_pipe = i
+        i += 1
+    return last_pipe
+
+
+def _has_unquoted_shell_chain(segment: str) -> bool:
+    """Return True if segment contains unquoted ';', '&', or '|'."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in segment:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double and ch in {";", "&", "|"}:
+            return True
+    return False
+
+
+def strip_trailing_output_pipe(command: str) -> tuple[str, str | None]:
+    """Strip trailing output-filtering shell pipe(s) so raw test exit codes are preserved.
+
+    Preserves pipes inside quotes (e.g. `grep -E "^(FAIL|ERROR):"`) and refuses to strip
+    when the right-hand side is chained with `;`, `&`, or another command.
+    Returns `(stripped_command, filter_name)` where `filter_name` is `None` if nothing stripped.
+    """
+    current = (command or "").strip()
+    if not current:
+        return "", None
+    stripped_filters: list[str] = []
+    while True:
+        pipe_idx = _find_last_top_level_pipe(current)
+        if pipe_idx <= 0:
+            break
+        lhs = current[:pipe_idx]
+        rhs = current[pipe_idx + 1 :].strip()
+        if not lhs.strip() or not rhs or _has_unquoted_shell_chain(rhs):
+            break
+        token_match = re.match(r"^([A-Za-z0-9_.-]+)(?:\s|$)", rhs)
+        if not token_match:
+            break
+        filter_cmd = token_match.group(1).lower()
+        if filter_cmd not in _OUTPUT_FILTER_COMMANDS:
+            break
+        lhs_clean = re.sub(r"\s+2>&1\s*$", "", lhs.rstrip()).strip()
+        if not lhs_clean:
+            break
+        stripped_filters.append(filter_cmd)
+        current = lhs_clean
+    if not stripped_filters:
+        return (command or "").strip(), None
+    stripped_filters.reverse()
+    return current, "|".join(stripped_filters)
+
+
+def is_grep_piped_command(command: str) -> bool:
+    """Return True if the command pipes output through grep/egrep/fgrep/rg."""
+    _, filter_name = strip_trailing_output_pipe(command)
+    if not filter_name:
+        return False
+    return any(tok in _GREP_FAMILY_FILTERS for tok in filter_name.split("|"))
 
 
 def _sha256_bytes(data: bytes | None) -> str | None:
@@ -77,12 +180,22 @@ def extract_failure_summary(output: str, *, max_chars: int = 1200) -> str:
                 "error:",
                 "fail:",
                 "failed",
+                "failures=",
+                "errors=",
+                "ok (",
                 "traceback",
+                'file "',
                 "typeerror",
                 "attributeerror",
                 "valueerror",
                 "keyerror",
                 "indexerror",
+                "importerror",
+                "modulenotfounderror",
+                "syntaxerror",
+                "indentationerror",
+                "improperlyconfigured",
+                "nameresolutionerror",
                 "returncode:",
             )
         ):
@@ -100,13 +213,15 @@ def detect_verification_passed(
     tool_ok: bool,
     returncode: int | None,
     output: str,
+    command: str = "",
 ) -> bool:
+    _ = command
     if not tool_ok:
         return False
     if returncode is not None and returncode != 0:
         return False
     lowered = (output or "").lower()
-    if any(marker in lowered for marker in _PIPED_FAILURE_MARKERS):
+    if any(pattern.search(lowered) for pattern in _FAILURE_PATTERNS):
         return False
     return True
 
@@ -384,7 +499,12 @@ class CandidatePatchTracker:
         with self._lock:
             kind = classify_verification_command(tool, command)
             fp = _command_fingerprint(tool, command)
-            passed = detect_verification_passed(tool_ok=tool_ok, returncode=returncode, output=output)
+            passed = detect_verification_passed(
+                tool_ok=tool_ok,
+                returncode=returncode,
+                output=output,
+                command=command,
+            )
             excerpt = extract_failure_summary(output, max_chars=800) if not passed else (output or "").strip()[-400:]
 
             test_rec = TestExecutionRecord(
@@ -434,12 +554,25 @@ class CandidatePatchTracker:
                     self.failure_evidences.append(ev)
                     created_or_updated = ev
             elif passed:
-                # Only resolve historical failures whose EXACT canonical command re-passed.
+                # Resolve historical failures whose exact canonical command re-passed, OR whose
+                # trailing-pipe-stripped base runner command re-passed cleanly without grep masking.
+                base_cmd, _ = strip_trailing_output_pipe(command)
+                base_fp = _command_fingerprint(tool, base_cmd) if base_cmd else fp
+                has_grep_pipe = is_grep_piped_command(command)
                 for ev in self.failure_evidences:
-                    if ev.status == "unresolved" and ev.command_fingerprint == fp:
+                    if ev.status != "unresolved":
+                        continue
+                    if ev.command_fingerprint == fp:
                         ev.status = "reverified_passed"
                         ev.reverified_on_version = self._active_version
                         ev.reverified_step = step
+                    elif not has_grep_pipe and ev.tool == tool:
+                        ev_base_cmd, _ = strip_trailing_output_pipe(ev.command)
+                        ev_base_fp = _command_fingerprint(ev.tool, ev_base_cmd) if ev_base_cmd else ev.command_fingerprint
+                        if ev_base_fp == base_fp:
+                            ev.status = "reverified_passed"
+                            ev.reverified_on_version = self._active_version
+                            ev.reverified_step = step
 
             if self.versions:
                 self.versions[-1].unresolved_failure_ids = [
